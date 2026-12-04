@@ -1,6 +1,1 @@
-document.getElementById('whatsappBtn').addEventListener('click', function(){
-  const phone = '1234567890'; // Replace with your WhatsApp number
-  const text = encodeURIComponent('Hello, I would like to book a service.');
-  const url = `https://wa.me/${phone}?text=${text}`;
-  window.open(url, '_blank');
-});
+document.addEventListener('DOMContentLoaded', function() {\n  const form = document.getElementById('contactForm');\n  const messageEl = document.getElementById('formMessage');\n\n  form.addEventListener('submit', function(e) {\n    e.preventDefault();\n    // Simple validation\n    const name = form.name.value.trim();\n    const email = form.email.value.trim();\n    const message = form.message.value.trim();\n\n    if (!name || !email || !message) {\n      showMessage('Please fill in all fields.', false);\n      return;\n    }\n\n    // Simulate sending (no backend)\n    showMessage('Sending...', true);\n    setTimeout(() => {\n      showMessage('Thank you! Your message has been sent.', true);\n      form.reset();\n    }, 1200);\n  });\n\n  function showMessage(text, success) {\n    messageEl.textContent = text;\n    messageEl.style.color = success ? 'green' : 'red';\n  }\n});
