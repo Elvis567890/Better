@@ -1,1 +1,22 @@
-document.addEventListener('DOMContentLoaded', function() {\n  const form = document.getElementById('contactForm');\n  const messageEl = document.getElementById('formMessage');\n\n  form.addEventListener('submit', function(e) {\n    e.preventDefault();\n    // Simple validation\n    const name = form.name.value.trim();\n    const email = form.email.value.trim();\n    const message = form.message.value.trim();\n\n    if (!name || !email || !message) {\n      showMessage('Please fill in all fields.', false);\n      return;\n    }\n\n    // Simulate sending (no backend)\n    showMessage('Sending...', true);\n    setTimeout(() => {\n      showMessage('Thank you! Your message has been sent.', true);\n      form.reset();\n    }, 1200);\n  });\n\n  function showMessage(text, success) {\n    messageEl.textContent = text;\n    messageEl.style.color = success ? 'green' : 'red';\n  }\n});
+// Mobile navigation toggle
+const menuToggle = document.getElementById('menuToggle');
+const nav = document.getElementById('nav');
+
+menuToggle.addEventListener('click', () => {
+  nav.classList.toggle('show');
+});
+
+// Simple form handling (demo only)
+const contactForm = document.getElementById('contactForm');
+contactForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = contactForm.querySelector('input[type="text"]').value.trim();
+  const email = contactForm.querySelector('input[type="email"]').value.trim();
+  const message = contactForm.querySelector('textarea').value.trim();
+  if (name && email && message) {
+    alert(`Thank you, ${name}! Your message has been received.`);
+    contactForm.reset();
+  } else {
+    alert('Please fill in all fields.');
+  }
+});
