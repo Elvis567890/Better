@@ -504,7 +504,7 @@ jobs:
 
       - name: Write missing files only
         env:
-          TARGET_DIR: ${{ inputs.target_dir }}
+          TARGET_DIR: "${{ inputs.target_dir }}"
         run: |
           set -e
           DIR_VAL="${TARGET_DIR:-.}"
@@ -512,7 +512,7 @@ jobs:
 
       - name: Verify Python syntax
         env:
-          TARGET_DIR: ${{ inputs.target_dir }}
+          TARGET_DIR: "${{ inputs.target_dir }}"
         run: |
           set -e
           DIR_VAL="${TARGET_DIR:-.}"
