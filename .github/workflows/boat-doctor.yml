@@ -446,7 +446,7 @@ from write_missing_files import create_all_missing_files
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Scaffold Better Me employee workflow files if missing."
+        description="Scaffold Better Me employee workflow files."
     )
     parser.add_argument(
         "--dir",
@@ -461,12 +461,13 @@ def main() -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Accepted for compatibility; missing-only creation is preserved",
+        help="Overwrite existing files instead of skipping them",
     )
     args = parser.parse_args()
     create_all_missing_files(
         target_dir=Path(args.dir).resolve(),
         repo_root=Path(args.root).resolve(),
+        force=args.force,
     )
 
 
@@ -483,6 +484,10 @@ on:
         description: "Directory to write employee workflow files"
         required: false
         default: "."
+      force:
+        description: "Overwrite existing files if true"
+        required: false
+        default: "false"
   push:
     branches:
       - main
@@ -502,44 +507,50 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Write missing files only
+      - name: Write missing files
         env:
-          TARGET_DIR: "${{ inputs.target_dir }}"
+          TARGET_DIR: ${{ inputs.target_dir }}
+          FORCE_OVERWRITE: ${{ inputs.force }}
         run: |
-          set -e
+          set -euo pipefail
           DIR_VAL="${TARGET_DIR:-.}"
-          python write_missing_files.py --dir "$DIR_VAL"
+          FORCE_FLAG=""
+          if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python write_missing_files.py --dir "$DIR_VAL" $FORCE_FLAG
 
       - name: Verify Python syntax
         env:
-          TARGET_DIR: "${{ inputs.target_dir }}"
+          TARGET_DIR: ${{ inputs.target_dir }}
         run: |
-          set -e
+          set -euo pipefail
           DIR_VAL="${TARGET_DIR:-.}"
           python -m py_compile write_missing_files.py scaffold_better_me_employee.py "${DIR_VAL}/employee_workflow.py" "${DIR_VAL}/employee_telegram_handlers.py"
 
-      - name: Commit newly created files if any
+      - name: Commit newly created or updated files if any
         run: |
-          set -e
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           if ! git diff --staged --quiet; then
-            git commit -m "chore: create missing employee workflow files"
+            git commit -m "chore: sync employee workflow files"
             git push
           else
-            echo "No missing files needed to be created."
+            echo "No file changes needed."
           fi
 '''
 
 
 def write_file_if_missing(file_path: Path, content: str, force: bool = False) -> None:
-    if file_path.exists() and not force:
+    existed = file_path.exists()
+    if existed and not force:
         print(f"[SKIP - ALREADY EXISTS] {file_path}")
         return
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_text(content, encoding="utf-8")
-    action = "OVERWROTE" if file_path.exists() else "WROTE - WAS MISSING"
+    action = "OVERWROTE" if existed else "WROTE - WAS MISSING"
     print(f"[{action}] {file_path}")
 
 
@@ -569,7 +580,7 @@ def create_all_missing_files(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Check each needed file and write only those that are missing."
+        description="Check each needed file and write missing ones (or overwrite with --force)."
     )
     parser.add_argument(
         "--dir",
