@@ -1,68 +1,37 @@
-name: Boat Trigger & Employee Workflow
+import argparse
+from pathlib import Path
 
-on:
-  workflow_dispatch:
-    inputs:
-      target_dir:
-        description: Directory to write employee workflow files
-        required: false
-        default: "."
-      force:
-        description: Overwrite existing files if true
-        required: false
-        default: "false"
-  push:
-    branches:
-      - main
 
-jobs:
-  build-and-scaffold:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+def write_if_missing(path: Path, content: str, force: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if force or not path.exists():
+        path.write_text(content, encoding="utf-8")
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Write missing employee workflow files.")
+    parser.add_argument("--dir", default=".", help="Directory to write workflow files")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing files")
+    args = parser.parse_args()
 
-      - name: Write missing files
-        env:
-          TARGET_DIR: ${{ inputs.target_dir }}
-          FORCE_OVERWRITE: ${{ inputs.force }}
-        run: |
-          set -euo pipefail
-          DIR_VAL="${TARGET_DIR:-.}"
-          FORCE_FLAG=""
-          if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
-            FORCE_FLAG="--force"
-          fi
-          python write_missing_files.py --dir "$DIR_VAL" $FORCE_FLAG
+    target_dir = Path(args.dir)
 
-      - name: Verify Python syntax
-        env:
-          TARGET_DIR: ${{ inputs.target_dir }}
-        run: |
-          set -euo pipefail
-          DIR_VAL="${TARGET_DIR:-.}"
-          python -m py_compile write_missing_files.py scaffold_better_me_employee.py "${DIR_VAL}/employee_workflow.py" "${DIR_VAL}/employee_telegram_handlers.py"
+    write_if_missing(
+        Path("scaffold_better_me_employee.py"),
+        "def scaffold_employee(target_dir: str = '.') -> str:\n    return target_dir\n",
+        args.force,
+    )
+    write_if_missing(
+        target_dir / "employee_workflow.py",
+        "def run_employee_workflow() -> str:\n    return 'ok'\n",
+        args.force,
+    )
+    write_if_missing(
+        target_dir / "employee_telegram_handlers.py",
+        "def handle_telegram_update(update: dict) -> dict:\n    return {'ok': True}\n",
+        args.force,
+    )
 
-      - name: Commit newly created or updated files if any
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: sync employee workflow files"
-            git pull --rebase origin "${GITHUB_REF_NAME#refs/heads/}"
-            git push
-          else
-            echo "No file changes needed."
-          fi
+
+if __name__ == "__main__":
+    main()
