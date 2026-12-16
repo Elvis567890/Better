@@ -1,13 +1,13 @@
-name: BOAT verify - present
+name: BOAT reconcile - fill missing & verify
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  verify:
+  reconcile-and-verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,102 +17,282 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 1. Verify environment & workspace
+      - name: 1. Audit workspace & required env var names (no secret values)
         run: |
-          echo "=== DATE & PATH ==="
-          date -u
+          echo "=== WORKSPACE AUDIT ==="
           pwd
-          echo "=== PYTHON & PIP ==="
-          python --version
-          pip --version
-          pip list
-          echo "=== ROOT & TOP-LEVEL TREE ==="
+          date -u
           ls -la
-          find . -maxdepth 3 -not -path '*/.*' -o -path './.github*' -o -path './.boat*' | sort
 
-      - name: 2. Verify expected files & workflows
-        run: |
-          echo "=== EXPECTED FILES CHECK ==="
-          for f in main.py bot.py requirements.txt .env .env.example README.md boat.db \
-                   boat/__init__.py boat/memory.py boat/planner.py boat/brain.py boat/run_once.py \
-                   boat/tools/__init__.py boat/tools/shell_tool.py boat/tools/browser_tool.py \
-                   boat/tools/phone_tool.py boat/tools/gmail_tool.py boat/tools/momo_tool.py \
-                   boat/tools/github_tool.py boat/tools/social_tool.py boat/tools/telegram_tool.py \
-                   boat/triggers/__init__.py boat/triggers/telegram_trigger.py boat/triggers/whatsapp_trigger.py; do
-            if [ -e "$f" ]; then
-              size=$(wc -c < "$f" 2>/dev/null || echo "dir")
-              echo "PRESENT  | $f | bytes: $size"
+          echo "=== ENV VAR PRESENCE CHECK (NAMES ONLY) ==="
+          for k in BOAT_LLM_BASE BOAT_LLM_KEY BOAT_LLM_MODEL \
+                   TELEGRAM_BOT_TOKEN TELEGRAM_ALLOWED GITHUB_TOKEN \
+                   GMAIL_USER GMAIL_APP_PASSWORD \
+                   MOMO_BASE_URL MOMO_SUBSCRIPTION_KEY \
+                   TWILIO_SID TWILIO_TOKEN TWILIO_WA_FROM \
+                   BOAT_DAILY_GOAL BOAT_DB BOAT_CMD BOAT_CHAT; do
+            val="${!k:-}"
+            if [ -n "$val" ]; then
+              echo "SET     | $k (len=${#val})"
             else
-              echo "MISSING  | $f"
+              echo "MISSING | $k"
             fi
           done
 
-          echo "=== WORKFLOWS CHECK ==="
-          ls -la .github/workflows 2>/dev/null || echo "No .github/workflows directory"
-          ls -la github 2>/dev/null || true
-
-      - name: 3. Verify requirements.txt & boat.db
+      - name: 2. Add only missing files & lines (leave existing intact)
         run: |
-          echo "=== REQUIREMENTS.TXT ==="
-          if [ -f requirements.txt ]; then
-            cat requirements.txt
-            python -m pip install --dry-run -r requirements.txt || true
-          else
-            echo "No requirements.txt found"
-          fi
+          mkdir -p boat/tools boat/triggers
 
-          echo "=== BOAT.DB CHECK ==="
-          if [ -f boat.db ]; then
-            python - <<'EOF'
-          import sqlite3
-          conn = sqlite3.connect("boat.db")
-          cur = conn.cursor()
-          tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-          print("SQLite tables in boat.db:", tables)
-          for t in tables:
-              cnt = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-              print(f"  - {t}: {cnt} rows")
-          conn.close()
+          if [ ! -f requirements.txt ]; then
+            cat > requirements.txt <<'EOF'
+          httpx>=0.27
+          playwright>=1.44
+          fastapi>=0.111
+          uvicorn>=0.30
+          python-multipart>=0.0.9
           EOF
+            echo "ADDED FILE | requirements.txt"
           else
-            echo "No boat.db found"
+            echo "KEPT FILE  | requirements.txt"
+            for pkg in "httpx>=0.27" "playwright>=1.44" "fastapi>=0.111" "uvicorn>=0.30" "python-multipart>=0.0.9"; do
+              base_pkg="${pkg%%[><=]*}"
+              if ! grep -qiE "^${base_pkg}([><=!~ ]|$)" requirements.txt; then
+                echo "$pkg" >> requirements.txt
+                echo "ADDED PKG  | $pkg -> requirements.txt"
+              fi
+            done
           fi
 
-      - name: 4. Verify Python syntax & imports (skipping Telegram)
+          if [ ! -f .env.example ]; then
+            cat > .env.example <<'EOF'
+          BOAT_LLM_BASE=https://api.openai.com/v1
+          BOAT_LLM_KEY=sk-...
+          BOAT_LLM_MODEL=gpt-4o-mini
+          TELEGRAM_BOT_TOKEN=123:abc
+          TELEGRAM_ALLOWED=123456789
+          GITHUB_TOKEN=ghp_...
+          GMAIL_USER=you@gmail.com
+          GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx
+          MOMO_BASE_URL=
+          MOMO_SUBSCRIPTION_KEY=
+          TWILIO_SID=
+          TWILIO_TOKEN=
+          TWILIO_WA_FROM=+1...
+          BOAT_DAILY_GOAL=10
+          EOF
+            echo "ADDED FILE | .env.example"
+          else
+            echo "KEPT FILE  | .env.example"
+            for line in \
+              "BOAT_LLM_BASE=https://api.openai.com/v1" \
+              "BOAT_LLM_KEY=sk-..." \
+              "BOAT_LLM_MODEL=gpt-4o-mini" \
+              "TELEGRAM_BOT_TOKEN=123:abc" \
+              "TELEGRAM_ALLOWED=123456789" \
+              "GITHUB_TOKEN=ghp_..." \
+              "GMAIL_USER=you@gmail.com" \
+              "GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx" \
+              "MOMO_BASE_URL=" \
+              "MOMO_SUBSCRIPTION_KEY=" \
+              "TWILIO_SID=" \
+              "TWILIO_TOKEN=" \
+              "TWILIO_WA_FROM=+1..." \
+              "BOAT_DAILY_GOAL=10"; do
+              key="${line%%=*}"
+              if ! grep -q "^${key}=" .env.example; then
+                echo "$line" >> .env.example
+                echo "ADDED KEY  | $key -> .env.example"
+              fi
+            done
+          fi
+
+          if [ ! -f boat/__init__.py ]; then
+            echo "# BOAT package" > boat/__init__.py
+            echo "ADDED FILE | boat/__init__.py"
+          else
+            echo "KEPT FILE  | boat/__init__.py"
+          fi
+
+          if [ ! -f boat/tools/__init__.py ]; then
+            cat > boat/tools/__init__.py <<'EOF'
+          import inspect
+
+          REGISTRY = {}
+
+          def tool(name, desc, params=None, danger="low"):
+              def deco(fn):
+                  REGISTRY[name] = {"name": name, "desc": desc, "fn": fn,
+                                    "params": params or {"type": "object", "properties": {}},
+                                    "danger": danger}
+                  return fn
+              return deco
+
+          def tool_specs():
+              return [{"name": v["name"], "description": v["desc"], "parameters": v["params"]}
+                      for v in REGISTRY.values()]
+
+          async def call_tool(name, args):
+              if name not in REGISTRY: raise KeyError(f"unknown tool: {name}")
+              fn = REGISTRY[name]["fn"]
+              if inspect.iscoroutinefunction(fn):
+                  return await fn(**(args or {}))
+              return fn(**(args or {}))
+
+          def load_all():
+              from . import (shell_tool, browser_tool, phone_tool, gmail_tool,
+                             momo_tool, github_tool, social_tool, telegram_tool)
+          EOF
+            echo "ADDED FILE | boat/tools/__init__.py"
+          else
+            echo "KEPT FILE  | boat/tools/__init__.py"
+          fi
+
+          if [ ! -f boat/memory.py ]; then
+            cat > boat/memory.py <<'EOF'
+          import json, os, sqlite3, time
+
+          SCHEMA = """
+          CREATE TABLE IF NOT EXISTS missions(
+            id TEXT PRIMARY KEY, command TEXT, source TEXT, status TEXT,
+            money_today REAL DEFAULT 0, pivots INTEGER DEFAULT 0,
+            created REAL, updated REAL, meta TEXT);
+          CREATE TABLE IF NOT EXISTS payments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mission_id TEXT, source TEXT, amount REAL, currency TEXT,
+            ref TEXT, verified INTEGER DEFAULT 0, ts REAL);
+          CREATE TABLE IF NOT EXISTS opportunities(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT, url TEXT, pays_today INTEGER, cost REAL,
+            eta_hours REAL, notes TEXT, ts REAL);
+          CREATE TABLE IF NOT EXISTS lessons(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mission_id TEXT, kind TEXT, text TEXT, ts REAL);
+          CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+          """
+
+          class Memory:
+              def __init__(self, path=None):
+                  self.path = path or os.environ.get("BOAT_DB", "boat.db")
+                  self.db = sqlite3.connect(self.path, check_same_thread=False)
+                  self.db.executescript(SCHEMA); self.db.commit()
+
+              def create_mission(self, mid, command, source):
+                  now = time.time()
+                  self.db.execute("INSERT INTO missions(id,command,source,status,created,updated) VALUES(?,?,?,?,?,?)",
+                                  (mid, command, source, "thinking", now, now))
+                  self.db.commit()
+
+              def update_mission(self, mid, **kw):
+                  if not kw: return
+                  cols = ", ".join(f"{k}=?" for k in kw)
+                  self.db.execute(f"UPDATE missions SET {cols}, updated=? WHERE id=?",
+                                  (*kw.values(), time.time(), mid))
+                  self.db.commit()
+
+              def record_payment(self, mid, source, amount, currency="USD", ref="", verified=0):
+                  self.db.execute("INSERT INTO payments(mission_id,source,amount,currency,ref,verified,ts) VALUES(?,?,?,?,?,?,?)",
+                                  (mid, source, amount, currency, ref, verified, time.time()))
+                  self.db.commit()
+
+              def money_today(self):
+                  start = time.time() - 86400
+                  cur = self.db.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE verified=1 AND ts>=?", (start,))
+                  return float(cur.fetchone()[0] or 0)
+
+              def add_lesson(self, mid, kind, text):
+                  self.db.execute("INSERT INTO lessons(mission_id,kind,text,ts) VALUES(?,?,?,?)",
+                                  (mid, kind, text, time.time())); self.db.commit()
+
+              def add_opportunity(self, title, url, pays_today, cost, eta_hours, notes=""):
+                  self.db.execute("INSERT INTO opportunities(title,url,pays_today,cost,eta_hours,notes,ts) VALUES(?,?,?,?,?,?,?)",
+                                  (title, url, int(pays_today), cost, eta_hours, notes, time.time()))
+                  self.db.commit()
+
+              def recent_context(self, n=5):
+                  missions = self.db.execute("SELECT id, command, status, money_today FROM missions ORDER BY created DESC LIMIT ?", (n,)).fetchall()
+                  lessons = self.db.execute("SELECT kind, text FROM lessons ORDER BY ts DESC LIMIT 10").fetchall()
+                  return {
+                      "recent_missions": [{"id": m[0], "command": m[1], "status": m[2], "money_today": m[3]} for m in missions],
+                      "lessons": [{"kind": l[0], "text": l[1]} for l in lessons],
+                      "money_today_total": self.money_today(),
+                  }
+          EOF
+            echo "ADDED FILE | boat/memory.py"
+          else
+            echo "KEPT FILE  | boat/memory.py"
+          fi
+
+          if [ ! -f boat/run_once.py ]; then
+            cat > boat/run_once.py <<'EOF'
+          import asyncio, os
+          from .brain import Boat
+
+          def main():
+              cmd = os.environ.get("BOAT_CMD") or "make money anywhere today"
+              chat = os.environ.get("BOAT_CHAT") or None
+              asyncio.run(Boat().handle(cmd, source="github", reply_to=chat))
+
+          if __name__ == "__main__":
+              main()
+          EOF
+            echo "ADDED FILE | boat/run_once.py"
+          else
+            echo "KEPT FILE  | boat/run_once.py"
+          fi
+
+          if [ ! -f boat/triggers/__init__.py ]; then
+            echo "# BOAT triggers package" > boat/triggers/__init__.py
+            echo "ADDED FILE | boat/triggers/__init__.py"
+          else
+            echo "KEPT FILE  | boat/triggers/__init__.py"
+          fi
+
+      - name: 3. Install dependencies & run full verification
         run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
           python - <<'EOF'
-          import importlib, pathlib, py_compile, sys
+          import importlib, pathlib, py_compile, sqlite3, sys
 
           sys.path.insert(0, ".")
-          py_files = sorted(pathlib.Path("boat").rglob("*.py")) if pathlib.Path("boat").exists() else []
-          print(f"Found {len(py_files)} Python files under boat/")
-
+          boat_dir = pathlib.Path("boat")
+          py_files = sorted(boat_dir.rglob("*.py")) if boat_dir.exists() else []
+          print(f"=== PYTHON SYNTAX CHECK ({len(py_files)} files) ===")
           for p in py_files:
-              try:
-                  py_compile.compile(str(p), doraise=True)
-                  print(f"SYNTAX OK | {p}")
-              except Exception as e:
-                  print(f"SYNTAX ERR | {p} -> {e}")
+              py_compile.compile(str(p), doraise=True)
+              print(f"SYNTAX OK | {p}")
 
-          modules = [
-              "boat.memory",
-              "boat.planner",
-              "boat.tools",
-              "boat.tools.shell_tool",
-              "boat.tools.browser_tool",
-              "boat.tools.phone_tool",
-              "boat.tools.gmail_tool",
-              "boat.tools.momo_tool",
-              "boat.tools.github_tool",
-              "boat.tools.social_tool",
-              "boat.triggers.whatsapp_trigger",
-              "boat.brain",
-              "boat.run_once",
-          ]
-          for mod in modules:
+          print("=== DATABASE SCHEMA & TABLE CHECK ===")
+          db_path = pathlib.Path("boat.db")
+          conn = sqlite3.connect(str(db_path))
+          if boat_dir.joinpath("memory.py").exists():
+              from boat.memory import SCHEMA
+              conn.executescript(SCHEMA)
+              conn.commit()
+          tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+          print("Tables:", tables)
+          for t in tables:
+              cnt = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+              print(f"  {t}: {cnt} rows")
+          conn.close()
+
+          print("=== MODULE IMPORT CHECK ===")
+          for p in py_files:
+              mod = ".".join(p.with_suffix("").parts)
+              if mod.endswith(".__init__"):
+                  mod = mod[:-9]
               try:
                   importlib.import_module(mod)
-                  print(f"IMPORT OK | {mod}")
+                  print(f"IMPORT OK  | {mod}")
               except Exception as e:
                   print(f"IMPORT ERR | {mod} -> {e}")
           EOF
+
+      - name: 4. Commit only newly added/updated files
+        run: |
+          git config user.name  "boat-bot"
+          git config user.email "boat@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "boat: reconcile missing items & verify"
+          git push
