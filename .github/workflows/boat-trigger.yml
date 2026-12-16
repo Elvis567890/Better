@@ -1,6 +1,9 @@
 import argparse
-import os
+import re
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 EMPLOYEE_WORKFLOW_CODE = '''import json
 import os
@@ -21,7 +24,16 @@ ALLOWED_STAGES = [
     "declined",
 ]
 
-FORBIDDEN_KEY_WORDS = ("pin", "password", "passwd", "secret", "cvv", "otp", "withdrawal", "withdraw")
+FORBIDDEN_KEY_WORDS = (
+    "pin",
+    "password",
+    "passwd",
+    "secret",
+    "cvv",
+    "otp",
+    "withdrawal",
+    "withdraw",
+)
 FAKE_ACCOUNT_PATTERNS = (
     r"\\bfake\\s+(gmail|google|whatsapp|account|email)\\b",
     r"\\bburner\\s+(gmail|whatsapp|account|email)\\b",
@@ -73,20 +85,30 @@ def init_employee_tables() -> None:
         conn.commit()
 
 
-def validate_guardrails(text: str, extra_fields: Optional[Dict[str, Any]] = None) -> Optional[str]:
+def validate_guardrails(
+    text: str, extra_fields: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
     """Returns an error message if safety rules are violated, else None."""
     lowered = (text or "").lower()
     for pat in FAKE_ACCOUNT_PATTERNS:
         if re.search(pat, lowered):
-            return "Blocked by guardrail: creating fake or burner accounts (Gmail/WhatsApp/other) is not allowed."
+            return (
+                "Blocked by guardrail: creating fake or burner accounts "
+                "(Gmail/WhatsApp/other) is not allowed."
+            )
 
     if extra_fields:
         for k, v in extra_fields.items():
             k_low = str(k).lower()
             if any(word in k_low for word in FORBIDDEN_KEY_WORDS):
                 return f"Blocked by guardrail: '{k}' is not permitted."
-            if isinstance(v, str) and re.search(r"\\b(pin|password|otp)\\b\\s*[:=]?\\s*\\S+", v.lower()):
-                return "Blocked by guardrail: PINs, passwords, or OTPs must never be stored or processed."
+            if isinstance(v, str) and re.search(
+                r"\\b(pin|password|otp)\\b\\s*[:=]?\\s*\\S+", v.lower()
+            ):
+                return (
+                    "Blocked by guardrail: PINs, passwords, or OTPs must never "
+                    "be stored or processed."
+                )
     return None
 
 
@@ -95,17 +117,23 @@ def sanitize_payout_label(payout_label: str) -> str:
     cleaned = (payout_label or "").strip()
     if not cleaned:
         return "Receiving account to be confirmed by employer before sending invoice"
-    cleaned = re.sub(r"(?i)\\b(pin|password|pass|otp|cvv)\\s*[:=]\\s*\\S+", "[REDACTED]", cleaned)
+    cleaned = re.sub(
+        r"(?i)\\b(pin|password|pass|otp|cvv)\\s*[:=]\\s*\\S+", "[REDACTED]", cleaned
+    )
     return cleaned[:160]
 
 
 def _extract_target_amount(goal_text: str) -> str:
-    match = re.search(r"(\\$|USD\\s*|RWF\\s*|FRW\\s*)?\\d[\\d,]*(?:\\.\\d{1,2})?\\s*(USD|RWF|FRW|\\$)?", goal_text, re.I)
+    match = re.search(
+        r"(\\$|USD\\s*|RWF\\s*|FRW\\s*)?\\d[\\d,]*(?:\\.\\d{1,2})?\\s*(USD|RWF|FRW|\\$)?",
+        goal_text,
+        re.I,
+    )
     return match.group(0).strip() if match else "As agreed with client"
 
 
 def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str, Any]:
-    """Turns any goal into an actionable execution plan, real work drafts, payment note, and human handoffs."""
+    """Turns any goal into an actionable execution plan, work drafts, payment note, and handoffs."""
     safe_payout = sanitize_payout_label(payout_label)
     amount = _extract_target_amount(goal_text)
 
@@ -119,8 +147,9 @@ def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str,
 
     deliverables = {
         "client_pitch_draft": (
-            f"Hi — I can help you achieve '{goal_text}'. I work fast with structured milestones and clear deliverables. "
-            f"Estimated target/rate: {amount}. Once the agreed deliverable is ready, I'll share clear payment instructions."
+            f"Hi — I can help you achieve '{goal_text}'. I work fast with structured "
+            f"milestones and clear deliverables. Estimated target/rate: {amount}. Once the "
+            f"agreed deliverable is ready, I'll share clear payment instructions."
         ),
         "work_checklist": [
             f"Define exact deliverable for goal: {goal_text}",
@@ -129,8 +158,8 @@ def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str,
             "Prepare final handoff summary and payment request",
         ],
         "execution_notes": (
-            "Focus on a concrete, high-value outcome rather than generic text—clients pay for working solutions, "
-            "clear execution, and reliable follow-through."
+            "Focus on a concrete, high-value outcome rather than generic text—clients pay "
+            "for working solutions, clear execution, and reliable follow-through."
         ),
     }
 
@@ -158,7 +187,9 @@ def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str,
     }
 
 
-def create_job(goal_text: str, payout_label: str = "", auto_approve: bool = False) -> Dict[str, Any]:
+def create_job(
+    goal_text: str, payout_label: str = "", auto_approve: bool = False
+) -> Dict[str, Any]:
     init_employee_tables()
     err = validate_guardrails(goal_text, {"payout_label": payout_label})
     if err:
@@ -208,7 +239,10 @@ def create_job(goal_text: str, payout_label: str = "", auto_approve: bool = Fals
 def transition_job(job_id: int, new_stage: str, note: str = "") -> Dict[str, Any]:
     init_employee_tables()
     if new_stage not in ALLOWED_STAGES:
-        return {"ok": False, "error": f"Invalid stage '{new_stage}'. Allowed: {ALLOWED_STAGES}"}
+        return {
+            "ok": False,
+            "error": f"Invalid stage '{new_stage}'. Allowed: {ALLOWED_STAGES}",
+        }
 
     err = validate_guardrails(note)
     if err:
@@ -216,7 +250,9 @@ def transition_job(job_id: int, new_stage: str, note: str = "") -> Dict[str, Any
 
     now = _now_iso()
     with _connect() as conn:
-        row = conn.execute("SELECT id, stage FROM employee_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT id, stage FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
         if not row:
             return {"ok": False, "error": f"Job #{job_id} not found."}
 
@@ -224,7 +260,9 @@ def transition_job(job_id: int, new_stage: str, note: str = "") -> Dict[str, Any
             "UPDATE employee_jobs SET stage = ?, updated_at = ? WHERE id = ?",
             (new_stage, now, job_id),
         )
-        detail = f"Stage changed: {row['stage']} -> {new_stage}" + (f" | {note}" if note else "")
+        detail = f"Stage changed: {row['stage']} -> {new_stage}" + (
+            f" | {note}" if note else ""
+        )
         conn.execute(
             "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
             (job_id, "stage_change", detail, now),
@@ -244,7 +282,9 @@ def set_job_payout(job_id: int, payout_label: str) -> Dict[str, Any]:
     now = _now_iso()
 
     with _connect() as conn:
-        row = conn.execute("SELECT goal_text, target_amount FROM employee_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT goal_text, target_amount FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
         if not row:
             return {"ok": False, "error": f"Job #{job_id} not found."}
 
@@ -271,7 +311,9 @@ def set_job_payout(job_id: int, payout_label: str) -> Dict[str, Any]:
 def get_job(job_id: int) -> Dict[str, Any]:
     init_employee_tables()
     with _connect() as conn:
-        row = conn.execute("SELECT * FROM employee_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
         if not row:
             return {"ok": False, "error": f"Job #{job_id} not found."}
         logs = conn.execute(
@@ -367,7 +409,7 @@ def handle_employee_telegram_command(text: str) -> Optional[str]:
         ("/job_paid ", "paid", "Employer confirmed payment received"),
     ):
         if msg.startswith(prefix):
-            job_id = _parse_job_id(msg[len(prefix):])
+            job_id = _parse_job_id(msg[len(prefix) :])
             if job_id is None:
                 return f"Usage: {prefix.strip()} <job_id>"
             return format_job_telegram_message(transition_job(job_id, stage, label))
@@ -391,17 +433,53 @@ def handle_employee_telegram_command(text: str) -> Optional[str]:
         jobs = list_jobs(limit=8)
         if not jobs:
             return "No employee jobs yet. Send /work <your goal> to start one."
-        lines = [f"#{j['id']} [{j['stage']}] {j['goal_text']} ({j['target_amount']})" for j in jobs]
+        lines = [
+            f"#{j['id']} [{j['stage']}] {j['goal_text']} ({j['target_amount']})"
+            for j in jobs
+        ]
         return "📂 Recent Employee Jobs:\\n" + "\\n".join(lines)
 
     return None
 '''
 
 
-def write_files(target_dir: Path, force: bool = False) -> None:
+def _unescape_generated_source(raw_text: str) -> str:
+    """Converts literal \\n sequences inside the template string into real newlines."""
+    return raw_text.replace("\\n", "\n")
+
+
+def patch_app_file(app_path: Path) -> None:
+    """Optionally adds an import hook for handle_employee_telegram_command if missing."""
+    if not app_path.exists():
+        print(f"[WARN] App file not found for patching: {app_path}")
+        return
+
+    original = app_path.read_text(encoding="utf-8")
+    if "handle_employee_telegram_command" in original:
+        print(f"[SKIP] {app_path} already references handle_employee_telegram_command")
+        return
+
+    hook_block = (
+        "\n# --- Better Me Employee Workflow Hook ---\n"
+        "try:\n"
+        "    from employee_telegram_handlers import handle_employee_telegram_command\n"
+        "except ImportError:\n"
+        "    handle_employee_telegram_command = None\n"
+    )
+    app_path.write_text(original + hook_block, encoding="utf-8")
+    print(f"[PATCHED] {app_path} with employee_telegram_handlers import hook")
+
+
+def write_files(
+    target_dir: Path, force: bool = False, patch_file: Optional[Path] = None
+) -> None:
     files_to_write = {
-        target_dir / "employee_workflow.py": EMPLOYEE_WORKFLOW_CODE,
-        target_dir / "employee_telegram_handlers.py": EMPLOYEE_TELEGRAM_HANDLERS_CODE,
+        target_dir / "employee_workflow.py": _unescape_generated_source(
+            EMPLOYEE_WORKFLOW_CODE
+        ),
+        target_dir / "employee_telegram_handlers.py": _unescape_generated_source(
+            EMPLOYEE_TELEGRAM_HANDLERS_CODE
+        ),
     }
 
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -412,9 +490,14 @@ def write_files(target_dir: Path, force: bool = False) -> None:
         path.write_text(content, encoding="utf-8")
         print(f"[WROTE] {path}")
 
+    if patch_file is not None:
+        patch_app_file(patch_file.resolve())
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Write Better Me employee workflow files.")
+    parser = argparse.ArgumentParser(
+        description="Write Better Me employee workflow files cleanly."
+    )
     parser.add_argument(
         "--dir",
         default=".",
@@ -425,8 +508,14 @@ def main() -> None:
         action="store_true",
         help="Overwrite existing files if they already exist",
     )
+    parser.add_argument(
+        "--patch-app",
+        default=None,
+        help="Optional path to web_app.py or better_me.py to append the handler import hook",
+    )
     args = parser.parse_args()
-    write_files(Path(args.dir).resolve(), force=args.force)
+    patch_path = Path(args.patch_app) if args.patch_app else None
+    write_files(Path(args.dir).resolve(), force=args.force, patch_file=patch_path)
 
 
 if __name__ == "__main__":
