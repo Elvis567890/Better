@@ -1,4 +1,5 @@
 import argparse
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -500,7 +501,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--dir",
-        default=".",
+        default=os.getenv("BETTER_ME_TARGET_DIR", "."),
         help="Target directory where files should be written (default: current directory)",
     )
     parser.add_argument(
