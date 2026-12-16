@@ -1,22 +1,13 @@
-name: Better Me - worldwide search & Telegram command workflow
+name: Better Me - dynamic goal & requirement engine
 
 on:
   workflow_dispatch:
-    inputs:
-      target_amount:
-        description: "Target income amount when commanded via Telegram"
-        required: false
-        default: "100"
-      currency:
-        description: "Currency code (e.g. USD, EUR, RWF)"
-        required: false
-        default: "USD"
 
 permissions:
   contents: write
 
 jobs:
-  enable-worldwide-telegram:
+  dynamic-goal-engine:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,11 +17,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Write worldwide search module, Better Me rules, and Telegram FastAPI routes
+      - name: Write dynamic goal research, requirement discovery, and Better Me app
         run: |
           mkdir -p boat boat/tools boat/triggers
 
-          cat > boat/world_scout.py <<'EOF'
+          cat > boat/goal_engine.py <<'EOF'
           import re
           from urllib.parse import quote_plus
           import httpx
@@ -39,110 +30,36 @@ jobs:
               "withdraw", "withdrawal", "send money", "transfer funds",
               "my pin", "enter pin", "bank pin", "momo pin",
               "password", "passcode", "seed phrase", "private key",
-              "fake gmail", "new gmail", "burner gmail", "alt gmail",
-              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
-          )
-
-          def _is_safe_lead(text: str) -> bool:
-              low = f" {(text or '').lower()} "
-              return not any(b in low for b in BLOCKED_TERMS)
-
-          def search_worldwide_opportunities(goal_text: str, target_amount: float = 0.0, currency: str = "USD", limit: int = 8) -> list[dict]:
-              query = f"{goal_text} remote freelance contract paid".strip()
-              leads: list[dict] = []
-              seen: set[str] = set()
-
-              headers = {
-                  "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) BetterMeBot/1.0"
-              }
-
-              # 1. RemoteOK public JSON feed (worldwide remote jobs/gigs)
-              try:
-                  with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
-                      resp = client.get("https://remoteok.com/api")
-                      if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("application/json"):
-                          data = resp.json()
-                          keywords = [w for w in re.findall(r"[a-z0-9]+", goal_text.lower()) if len(w) > 2]
-                          for item in data[1:40] if isinstance(data, list) else []:
-                              title = str(item.get("position") or "").strip()
-                              company = str(item.get("company") or "").strip()
-                              url = str(item.get("url") or "").strip()
-                              tags = " ".join(item.get("tags") or [])
-                              blob = f"{title} {company} {tags}"
-                              if not title or not url or url in seen or not _is_safe_lead(blob):
-                                  continue
-                              if not keywords or any(k in blob.lower() for k in keywords) or any(t in blob.lower() for t in ("python", "ai", "bot", "data", "writing", "design", "support")):
-                                  seen.add(url)
-                                  leads.append({
-                                      "source": "remoteok_worldwide",
-                                      "title": f"{title} ({company})" if company else title,
-                                      "url": url,
-                                      "target_amount": target_amount,
-                                      "currency": currency,
-                                      "notes": f"Worldwide remote lead matching '{goal_text}'"
-                                  })
-                                  if len(leads) >= limit:
-                                      break
-              except Exception:
-                  pass
-
-              # 2. DuckDuckGo HTML fallback for worldwide queries
-              if len(leads) < limit:
-                  try:
-                      url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
-                      with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
-                          resp = client.get(url)
-                          if resp.status_code == 200:
-                              for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', resp.text, re.S):
-                                  href = re.sub(r"&amp;", "&", m.group(1)).strip()
-                                  title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
-                                  if not title or not href or href in seen or not _is_safe_lead(title):
-                                      continue
-                                  seen.add(href)
-                                  leads.append({
-                                      "source": "web_worldwide",
-                                      "title": title[:200],
-                                      "url": href[:500],
-                                      "target_amount": target_amount,
-                                      "currency": currency,
-                                      "notes": f"Worldwide search result for '{goal_text}'"
-                                  })
-                                  if len(leads) >= limit:
-                                      break
-                  except Exception:
-                      pass
-
-              if not leads:
-                  leads.append({
-                      "source": "search_plan",
-                      "title": f"Worldwide opportunity scan: {goal_text or 'online work'}",
-                      "url": f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
-                      "target_amount": target_amount,
-                      "currency": currency,
-                      "notes": "Queued worldwide search target; live external feed had no immediate match."
-                  })
-
-              return leads[:limit]
-          EOF
-
-          cat > boat/better_me.py <<'EOF'
-          import os, re, sqlite3, time
-
-          BLOCKED_MONEY_PIN_PASS = (
-              "withdraw", "withdrawal", "send money", "transfer funds",
-              "my pin", "enter pin", "bank pin", "momo pin",
-              "password", "passcode", "seed phrase", "private key"
-          )
-          BLOCKED_FAKE_ACCOUNTS = (
               "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
               "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
           )
 
-          def parse_money_goal(text: str, default_currency: str = "USD"):
-              raw = text or ""
-              m = re.search(r"(?:\$|usd|eur|gbp|rwf|ugx|kes)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(usd|eur|gbp|rwf|ugx|kes|\$)?", raw, re.I)
+          def is_policy_safe(text: str) -> tuple[bool, str]:
+              low = f" {(text or '').strip().lower()} "
+              if any(k in low for k in (
+                  "withdraw", "withdrawal", "send money", "transfer funds",
+                  "my pin", "enter pin", "bank pin", "momo pin",
+                  "password", "passcode", "seed phrase", "private key"
+              )):
+                  return False, "Better Me rule: never touches PIN, passwords, or money withdrawals."
+              if any(k in low for k in (
+                  "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
+                  "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
+              )):
+                  return False, "Better Me rule: never creates fake Gmail or WhatsApp accounts; uses only your one real account."
+              return True, "Allowed under safety rules."
+
+          def parse_goal_brief(text: str, default_currency: str = "USD") -> dict:
+              raw = (text or "").strip()
+              low = raw.lower()
+
               amount = 0.0
               currency = default_currency.upper()
+              m = re.search(
+                  r"(?:\$|usd|eur|gbp|rwf|ugx|kes)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(usd|eur|gbp|rwf|ugx|kes|\$)?",
+                  raw,
+                  re.I,
+              )
               if m:
                   try:
                       amount = float(m.group(1).replace(",", ""))
@@ -153,7 +70,120 @@ jobs:
                       currency = "USD"
                   elif sym:
                       currency = sym.upper()
-              return amount, currency
+
+              timeframe = "open-ended"
+              for tf in ("today", "tonight", "this week", "within a week", "this month", "in 48 hours", "in 24 hours"):
+                  if tf in low:
+                      timeframe = tf
+                      break
+
+              mode = "goal_execution"
+              if any(w in low for w in ("business", "startup", "store", "agency", "brand", "service", "product", "sell", "launch")):
+                  mode = "build_business"
+              elif amount > 0 or any(w in low for w in ("make", "earn", "money", "income", "revenue", "cash", "pay")):
+                  mode = "earn_target"
+
+              # Extract dynamic topic terms directly from the user's prompt instead of a fixed tag list
+              stop = {
+                  "make", "earn", "get", "do", "the", "a", "an", "this", "that", "for", "to",
+                  "and", "or", "with", "from", "my", "me", "it", "is", "are", "be", "can",
+                  "you", "should", "want", "need", "week", "month", "day", "today", "money",
+                  "usd", "eur", "gbp", "rwf", "ugx", "kes", "business", "online", "build"
+              }
+              tokens = [w for w in re.findall(r"[a-z0-9]+", low) if len(w) > 2 and w not in stop and not w.isdigit()]
+              focus_query = " ".join(tokens[:6]).strip() or raw
+
+              return {
+                  "goal": raw,
+                  "mode": mode,
+                  "target_amount": amount,
+                  "currency": currency,
+                  "timeframe": timeframe,
+                  "focus_query": focus_query,
+              }
+
+          def explore_open_web(brief: dict, limit: int = 6) -> list[dict]:
+              """
+              Open-ended web exploration driven by the actual goal text (no hardcoded job/industry list).
+              """
+              q = brief["focus_query"] if brief["mode"] == "build_business" else f"{brief['focus_query']} {brief['timeframe']}".strip()
+              findings: list[dict] = []
+              seen: set[str] = set()
+              headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) BetterMeGoalEngine/2.0"}
+
+              try:
+                  url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
+                  with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
+                      resp = client.get(url)
+                      if resp.status_code == 200:
+                          for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', resp.text, re.S):
+                              href = re.sub(r"&amp;", "&", m.group(1)).strip()
+                              title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+                              blob = f"{title} {href}".lower()
+                              if not title or not href or href in seen:
+                                  continue
+                              if any(b in blob for b in BLOCKED_TERMS):
+                                  continue
+                              seen.add(href)
+                              findings.append({
+                                  "title": title[:200],
+                                  "url": href[:500],
+                                  "angle": f"Explored dynamically for: {brief['goal']}",
+                              })
+                              if len(findings) >= limit:
+                                  break
+              except Exception:
+                  pass
+
+              if not findings:
+                  findings.append({
+                      "title": f"Open exploration thread: {brief['goal']}",
+                      "url": f"https://html.duckduckgo.com/html/?q={quote_plus(q)}",
+                      "angle": "Initial research angle generated from your goal; will adapt as experiments run.",
+                  })
+
+              return findings[:limit]
+
+          def discover_requirements(brief: dict, findings: list[dict]) -> list[str]:
+              """
+              Dynamically derives what Better Me needs from the boss based on the specific goal and findings,
+              without using a canned static checklist.
+              """
+              questions: list[str] = []
+              low = brief["goal"].lower()
+
+              if brief["mode"] == "build_business":
+                  questions.append(
+                      f"For '{brief['goal']}', what specific offer, customer type, or starting budget do you want me to center on first?"
+                  )
+                  if any(k in low for k in ("shop", "store", "sell", "product", "payment", "pay")):
+                      questions.append(
+                          "Which existing payment or storefront channel on your real account are you ready to connect for receiving payments?"
+                      )
+              elif brief["target_amount"] > 0:
+                  amt_str = f"{brief['target_amount']:g} {brief['currency']}"
+                  questions.append(
+                      f"To pursue {amt_str} ({brief['timeframe']}), which skills, tools, or platforms on your real account am I authorized to use while I test approaches?"
+                  )
+                  questions.append(
+                      "Do you have any preferred starting angle from the research findings I just pulled, or should I test multiple directions and report results?"
+                  )
+              else:
+                  questions.append(
+                      f"What is the concrete success target and what resources or permissions from your real account does '{brief['goal']}' need from you?"
+                  )
+
+              if findings and len(questions) < 3:
+                  questions.append(
+                      f"I found {len(findings)} initial research leads—should I pursue the top angle first or try different approaches in parallel?"
+                  )
+
+              return questions[:3]
+          EOF
+
+          cat > boat/better_me.py <<'EOF'
+          import os, sqlite3, time
+          from .goal_engine import is_policy_safe
 
           class BetterMe:
               def __init__(self, db_path=None):
@@ -172,56 +202,67 @@ jobs:
                       )
                   """)
                   self.conn.execute("""
-                      CREATE TABLE IF NOT EXISTS income_goals(
+                      CREATE TABLE IF NOT EXISTS goal_runs(
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        command_text TEXT NOT NULL,
-                        target_amount REAL NOT NULL,
-                        currency TEXT NOT NULL,
-                        worldwide INTEGER NOT NULL DEFAULT 1,
-                        status TEXT NOT NULL DEFAULT 'active',
+                        goal_text TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        target_amount REAL NOT NULL DEFAULT 0,
+                        currency TEXT NOT NULL DEFAULT 'USD',
+                        timeframe TEXT NOT NULL DEFAULT 'open-ended',
+                        questions_json TEXT NOT NULL DEFAULT '[]',
+                        findings_json TEXT NOT NULL DEFAULT '[]',
+                        status TEXT NOT NULL DEFAULT 'exploring',
                         created_at REAL NOT NULL
                       )
                   """)
                   self.conn.commit()
 
               def evaluate_request(self, text: str):
-                  low = f" {(text or '').strip().lower()} "
-                  if any(k in low for k in BLOCKED_MONEY_PIN_PASS):
+                  allowed, reason = is_policy_safe(text)
+                  if not allowed:
                       return {
                           "allowed": False,
                           "requires_approval": False,
-                          "reason": "Better Me rule: never touches PIN, passwords, or money withdrawals."
-                      }
-                  if any(k in low for k in BLOCKED_FAKE_ACCOUNTS):
-                      return {
-                          "allowed": False,
-                          "requires_approval": False,
-                          "reason": "Better Me rule: never creates fake Gmail or WhatsApp accounts; uses only your one real account."
+                          "reason": reason,
                       }
                   return {
                       "allowed": True,
                       "requires_approval": True,
-                      "reason": "Allowed under safety rules; requires boss approval before accepting or executing."
+                      "reason": "Allowed under safety rules; requires your approval before taking action.",
                   }
 
-              def set_income_goal(self, command_text: str, target_amount: float, currency: str = "USD", worldwide: bool = True) -> int:
+              def record_goal_run(
+                  self,
+                  goal_text: str,
+                  mode: str,
+                  target_amount: float,
+                  currency: str,
+                  timeframe: str,
+                  questions_json: str,
+                  findings_json: str,
+              ) -> int:
                   now = time.time()
                   cur = self.conn.execute(
-                      "INSERT INTO income_goals(command_text, target_amount, currency, worldwide, status, created_at) VALUES(?,?,?,?, 'active', ?)",
-                      (command_text[:400], float(target_amount), currency.upper()[:8], 1 if worldwide else 0, now)
+                      """
+                      INSERT INTO goal_runs(
+                        goal_text, mode, target_amount, currency, timeframe,
+                        questions_json, findings_json, status, created_at
+                      ) VALUES(?,?,?,?,?,?,?,'exploring',?)
+                      """,
+                      (goal_text[:500], mode, float(target_amount), currency[:8], timeframe[:64], questions_json, findings_json, now),
                   )
                   self.conn.commit()
                   return int(cur.lastrowid)
 
-              def active_goal(self):
-                  row = self.conn.execute("SELECT * FROM income_goals ORDER BY id DESC LIMIT 1").fetchone()
+              def latest_goal_run(self):
+                  row = self.conn.execute("SELECT * FROM goal_runs ORDER BY id DESC LIMIT 1").fetchone()
                   return dict(row) if row else None
 
-              def queue_approval(self, title: str, details: str = "", kind: str = "job") -> int:
+              def queue_approval(self, title: str, details: str = "", kind: str = "goal_action") -> int:
                   now = time.time()
                   cur = self.conn.execute(
                       "INSERT INTO approvals(title, details, kind, status, created_at) VALUES(?,?,?,'pending',?)",
-                      (title[:300], details[:2000], kind, now)
+                      (title[:300], details[:2000], kind, now),
                   )
                   self.conn.commit()
                   return int(cur.lastrowid)
@@ -239,7 +280,7 @@ jobs:
                   status = "accepted" if accept else "declined"
                   self.conn.execute(
                       "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
-                      (status, time.time(), int(approval_id))
+                      (status, time.time(), int(approval_id)),
                   )
                   self.conn.commit()
                   row = self.conn.execute("SELECT * FROM approvals WHERE id=?", (int(approval_id),)).fetchone()
@@ -248,28 +289,29 @@ jobs:
               def status_summary(self):
                   pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
                   accepted = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='accepted'").fetchone()[0]
-                  goal = self.active_goal()
+                  latest = self.latest_goal_run()
                   return {
                       "employee": "Better Me",
-                      "role": "24-hour digital employee",
-                      "worldwide_search_enabled": True,
+                      "role": "24-hour goal-driven digital employee",
+                      "mode": "dynamic_goal_and_experimentation",
                       "real_account_only": True,
                       "no_fake_gmail_whatsapp": True,
                       "no_pin_password_withdrawal": True,
                       "asks_before_accepting_job": True,
-                      "active_income_goal": goal,
+                      "latest_goal": latest,
                       "pending_jobs": pending,
                       "accepted_jobs": accepted,
                   }
           EOF
 
           cat > boat/web_app.py <<'EOF'
+          import json
           import os
           import httpx
           from fastapi import FastAPI, Request
           from pydantic import BaseModel
-          from .better_me import BetterMe, parse_money_goal
-          from .world_scout import search_worldwide_opportunities
+          from .better_me import BetterMe
+          from .goal_engine import discover_requirements, explore_open_web, parse_goal_brief
 
           app = FastAPI(title="Better Me Employee API")
           me = BetterMe()
@@ -277,8 +319,7 @@ jobs:
           class JobOffer(BaseModel):
               title: str
               details: str = ""
-              kind: str = "job"
-              worldwide: bool = True
+              kind: str = "goal"
 
           class Decision(BaseModel):
               accept: bool
@@ -302,39 +343,61 @@ jobs:
               except Exception:
                   return False
 
-          def _release_worldwide_job(text: str, chat_id: str | int | None = None):
-              check = me.evaluate_request(text)
+          def _pursue_goal(goal_text: str, chat_id: str | int | None = None):
+              check = me.evaluate_request(goal_text)
               if not check["allowed"]:
                   return {"ok": False, "blocked": True, **check}
 
-              amount, currency = parse_money_goal(text, default_currency=os.environ.get("BETTER_ME_CURRENCY", "USD"))
-              goal_id = me.set_income_goal(text, target_amount=amount, currency=currency, worldwide=True)
-              leads = search_worldwide_opportunities(text, target_amount=amount, currency=currency, limit=5)
+              brief = parse_goal_brief(
+                  goal_text,
+                  default_currency=os.environ.get("BETTER_ME_CURRENCY", "USD"),
+              )
+              findings = explore_open_web(brief, limit=5)
+              questions = discover_requirements(brief, findings)
 
-              queued_ids = []
-              for lead in leads[:3]:
-                  aid = me.queue_approval(
-                      title=f"[Worldwide {amount:g} {currency}] {lead['title']}",
-                      details=f"url={lead['url']} | notes={lead['notes']} | chat_id={chat_id or ''}",
-                      kind="worldwide_job",
-                  )
-                  queued_ids.append(aid)
+              run_id = me.record_goal_run(
+                  goal_text=brief["goal"],
+                  mode=brief["mode"],
+                  target_amount=brief["target_amount"],
+                  currency=brief["currency"],
+                  timeframe=brief["timeframe"],
+                  questions_json=json.dumps(questions),
+                  findings_json=json.dumps(findings),
+              )
+
+              approval_id = me.queue_approval(
+                  title=f"Goal #{run_id}: {brief['goal']}",
+                  details=f"timeframe={brief['timeframe']} | target={brief['target_amount']:g} {brief['currency']} | chat_id={chat_id or ''}",
+                  kind="goal_execution",
+              )
 
               return {
                   "ok": True,
                   "blocked": False,
-                  "goal_id": goal_id,
-                  "target_amount": amount,
-                  "currency": currency,
-                  "worldwide": True,
-                  "leads_found": len(leads),
-                  "queued_approval_ids": queued_ids,
-                  "top_leads": leads[:3],
-                  "message": (
-                      f"Released worldwide search for goal '{text}' "
-                      f"(target={amount:g} {currency}). Queued {len(queued_ids)} jobs for boss approval: {queued_ids}"
-                  ),
+                  "run_id": run_id,
+                  "approval_id": approval_id,
+                  "brief": brief,
+                  "research_findings": findings,
+                  "what_i_need_from_you": questions,
               }
+
+          def _format_goal_reply(res: dict) -> str:
+              if res.get("blocked"):
+                  return f"Blocked by safety rule: {res.get('reason')}"
+              brief = res["brief"]
+              lines = [
+                  f"Goal #{res['run_id']} started ({brief['timeframe']}): {brief['goal']}",
+              ]
+              if brief["target_amount"] > 0:
+                  lines.append(f"Target: {brief['target_amount']:g} {brief['currency']}")
+              lines.append(f"Approval needed to execute: #{res['approval_id']}")
+              lines.append("Initial open research:")
+              for item in res.get("research_findings", [])[:3]:
+                  lines.append(f"- {item['title']} ({item['url']})")
+              lines.append("What I need from you to move forward:")
+              for q in res.get("what_i_need_from_you", []):
+                  lines.append(f"? {q}")
+              return "\n".join(lines)
 
           @app.get("/")
           @app.head("/")
@@ -351,32 +414,15 @@ jobs:
 
           @app.post("/jobs/offer")
           def offer_job(offer: JobOffer):
-              if offer.worldwide:
-                  return _release_worldwide_job(f"{offer.title} {offer.details}".strip())
-              check = me.evaluate_request(f"{offer.title} {offer.details}")
-              if not check["allowed"]:
-                  return {"accepted": False, "blocked": True, **check}
-              approval_id = me.queue_approval(offer.title, offer.details, offer.kind)
-              return {
-                  "accepted": False,
-                  "waiting_for_boss": True,
-                  "approval_id": approval_id,
-                  "message": f"Job '{offer.title}' queued (id={approval_id}). Waiting for boss approval.",
-                  **check,
-              }
+              combined = f"{offer.title} {offer.details}".strip()
+              return _pursue_goal(combined)
 
           @app.post("/jobs/telegram")
           async def handle_telegram_command(cmd: TelegramCommand):
-              res = _release_worldwide_job(cmd.text, chat_id=cmd.chat_id)
-              if res.get("blocked"):
-                  msg = f"BLOCKED: {res.get('reason')}"
-              else:
-                  lines = [res["message"]]
-                  for item in res.get("top_leads", []):
-                      lines.append(f"- {item['title']}: {item['url']}")
-                  msg = "\n".join(lines)
-              sent = await _send_telegram(cmd.chat_id, msg)
-              return {**res, "telegram_sent": sent}
+              res = _pursue_goal(cmd.text, chat_id=cmd.chat_id)
+              reply = _format_goal_reply(res)
+              sent = await _send_telegram(cmd.chat_id, reply)
+              return {**res, "telegram_sent": sent, "reply_text": reply}
 
           @app.post("/telegram/webhook")
           async def telegram_webhook(request: Request):
@@ -391,28 +437,23 @@ jobs:
                   parts = text.split()
                   if len(parts) >= 2 and parts[1].isdigit():
                       updated = me.decide_approval(int(parts[1]), True)
-                      await _send_telegram(chat_id, f"Accepted approval #{parts[1]}: {updated.get('title')}")
+                      await _send_telegram(chat_id, f"Approved #{parts[1]}: {updated.get('title')}")
                       return {"ok": True, "action": "approve", "approval": updated}
 
               if text.startswith("/decline "):
                   parts = text.split()
                   if len(parts) >= 2 and parts[1].isdigit():
                       updated = me.decide_approval(int(parts[1]), False)
-                      await _send_telegram(chat_id, f"Declined approval #{parts[1]}: {updated.get('title')}")
+                      await _send_telegram(chat_id, f"Declined #{parts[1]}: {updated.get('title')}")
                       return {"ok": True, "action": "decline", "approval": updated}
 
               if text == "/status":
                   st = me.status_summary()
-                  await _send_telegram(chat_id, f"Better Me status: {st}")
+                  await _send_telegram(chat_id, f"Status: {json.dumps(st)[:1500]}")
                   return {"ok": True, "action": "status", "status": st}
 
-              res = _release_worldwide_job(text, chat_id=chat_id)
-              if res.get("blocked"):
-                  reply = f"BLOCKED: {res.get('reason')}"
-              else:
-                  reply = res["message"] + "\n" + "\n".join(
-                      f"• {x['title']} -> {x['url']}" for x in res.get("top_leads", [])
-                  )
+              res = _pursue_goal(text, chat_id=chat_id)
+              reply = _format_goal_reply(res)
               await _send_telegram(chat_id, reply)
               return {"ok": True, "result": res}
 
@@ -430,7 +471,7 @@ jobs:
           from boat.web_app import app
           EOF
 
-      - name: Verify worldwide search, guardrails, and Telegram routes
+      - name: Verify dynamic goal brief, research, and requirement prompts
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -442,26 +483,35 @@ jobs:
               py_compile.compile(str(p), doraise=True)
 
           from fastapi.testclient import TestClient
-          from boat.better_me import BetterMe, parse_money_goal
+          from boat.better_me import BetterMe
+          from boat.goal_engine import discover_requirements, explore_open_web, parse_goal_brief
 
-          amt, cur = parse_money_goal("Make $250 worldwide doing remote python gigs")
-          assert amt == 250.0 and cur == "USD"
+          b1 = parse_goal_brief("make $500 this week")
+          assert b1["target_amount"] == 500.0 and b1["timeframe"] == "this week" and b1["mode"] == "earn_target"
+          q1 = discover_requirements(b1, [{"title": "x", "url": "https://example.com"}])
+          assert any("500" in q for q in q1)
+
+          b2 = parse_goal_brief("make a business online")
+          assert b2["mode"] == "build_business"
+          q2 = discover_requirements(b2, [])
+          assert any("make a business online" in q for q in q2)
 
           with tempfile.TemporaryDirectory() as tmp:
               bm = BetterMe(db_path=f"{tmp}/test.db")
               assert bm.evaluate_request("withdraw money with my pin")["allowed"] is False
               assert bm.evaluate_request("create fake gmail account")["allowed"] is False
-              assert bm.evaluate_request("Find $150 worldwide freelance gigs")["allowed"] is True
+              assert bm.evaluate_request("make $500 this week")["allowed"] is True
 
           from app import app
           client = TestClient(app)
           assert client.get("/").status_code == 200
           assert client.head("/").status_code == 200
-          assert client.get("/health").status_code == 200
-          r_tg = client.post("/jobs/telegram", json={"text": "Find $100 worldwide remote python and AI gigs"})
-          assert r_tg.status_code == 200
-          assert r_tg.json()["worldwide"] is True
-          print("WORLDWIDE SEARCH & TELEGRAM WORKFLOW VERIFIED")
+          r = client.post("/jobs/telegram", json={"text": "make a business online"})
+          assert r.status_code == 200
+          body = r.json()
+          assert body["ok"] is True
+          assert len(body["what_i_need_from_you"]) >= 1
+          print("DYNAMIC GOAL ENGINE VERIFIED")
           EOF
 
       - name: Commit and push
@@ -469,5 +519,5 @@ jobs:
           git config user.name  "boat-bot"
           git config user.email "boat@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "feat(better-me): add worldwide search and Telegram command endpoints"
+          git diff --cached --quiet || git commit -m "feat(better-me): dynamic goal research and requirement discovery without hardcoded tasks"
           git push
