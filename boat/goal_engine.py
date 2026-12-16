@@ -59,7 +59,6 @@ def parse_goal_brief(text: str, default_currency: str = "USD") -> dict:
     elif amount > 0 or any(w in low for w in ("make", "earn", "money", "income", "revenue", "cash", "pay")):
         mode = "earn_target"
 
-    # Extract dynamic topic terms directly from the user's prompt instead of a fixed tag list
     stop = {
         "make", "earn", "get", "do", "the", "a", "an", "this", "that", "for", "to",
         "and", "or", "with", "from", "my", "me", "it", "is", "are", "be", "can",
@@ -79,9 +78,6 @@ def parse_goal_brief(text: str, default_currency: str = "USD") -> dict:
     }
 
 def explore_open_web(brief: dict, limit: int = 6) -> list[dict]:
-    """
-    Open-ended web exploration driven by the actual goal text (no hardcoded job/industry list).
-    """
     q = brief["focus_query"] if brief["mode"] == "build_business" else f"{brief['focus_query']} {brief['timeframe']}".strip()
     findings: list[dict] = []
     seen: set[str] = set()
@@ -121,10 +117,6 @@ def explore_open_web(brief: dict, limit: int = 6) -> list[dict]:
     return findings[:limit]
 
 def discover_requirements(brief: dict, findings: list[dict]) -> list[str]:
-    """
-    Dynamically derives what Better Me needs from the boss based on the specific goal and findings,
-    without using a canned static checklist.
-    """
     questions: list[str] = []
     low = brief["goal"].lower()
 
