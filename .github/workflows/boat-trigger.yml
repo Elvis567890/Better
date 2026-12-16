@@ -1,3 +1,51 @@
+name: Boat Trigger & Employee Workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_dir:
+        description: "Directory to write employee workflow files"
+        required: false
+        default: "."
+      force:
+        description: "Overwrite existing files if true"
+        required: false
+        default: "false"
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-scaffold:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Write missing files
+        env:
+          TARGET_DIR: ${{ inputs.target_dir }}
+          FORCE_OVERWRITE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          DIR_VAL="${TARGET_DIR:-.}"
+          FORCE_FLAG=""
+          if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+
+          if [ ! -f "write_missing_files.py" ]; then
+            cat <<'EOF' > write_missing_files.py
 import argparse
 from pathlib import Path
 
@@ -15,7 +63,6 @@ def main() -> None:
     args = parser.parse_args()
 
     target_dir = Path(args.dir)
-
     write_if_missing(
         Path("scaffold_better_me_employee.py"),
         "def scaffold_employee(target_dir: str = '.') -> str:\n    return target_dir\n",
@@ -35,3 +82,29 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+EOF
+          fi
+
+          python write_missing_files.py --dir "$DIR_VAL" $FORCE_FLAG
+
+      - name: Verify Python syntax
+        env:
+          TARGET_DIR: ${{ inputs.target_dir }}
+        run: |
+          set -euo pipefail
+          DIR_VAL="${TARGET_DIR:-.}"
+          python -m py_compile write_missing_files.py scaffold_better_me_employee.py "${DIR_VAL}/employee_workflow.py" "${DIR_VAL}/employee_telegram_handlers.py"
+
+      - name: Commit newly created or updated files if any
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: sync employee workflow files"
+            git pull --rebase origin "${GITHUB_REF_NAME#refs/heads/}"
+            git push
+          else
+            echo "No file changes needed."
+          fi
