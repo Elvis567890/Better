@@ -1,110 +1,118 @@
-name: BOAT trigger
+name: BOAT verify - present
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: boat-trigger
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  poll-and-run:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install dependencies
+      - name: 1. Verify environment & workspace
         run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install httpx
-          python -m playwright install --with-deps chromium || true
+          echo "=== DATE & PATH ==="
+          date -u
+          pwd
+          echo "=== PYTHON & PIP ==="
+          python --version
+          pip --version
+          pip list
+          echo "=== ROOT & TOP-LEVEL TREE ==="
+          ls -la
+          find . -maxdepth 3 -not -path '*/.*' -o -path './.github*' -o -path './.boat*' | sort
 
-      - name: Poll Telegram
-        env:
-          TG_TOKEN:   ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_ALLOWED: ${{ secrets.TELEGRAM_ALLOWED }}
+      - name: 2. Verify expected files & workflows
         run: |
-          mkdir -p .boat
-          OFFSET=0
-          [ -f .boat/tg_offset ] && OFFSET=$(cat .boat/tg_offset)
-          curl -s "https://api.telegram.org/bot${TG_TOKEN}/getUpdates?offset=${OFFSET}&timeout=0" -o updates.json
-          python - <<'PY'
-          import json, os, pathlib
-          data = json.load(open("updates.json"))
-          allowed = set(filter(None, os.environ.get("TG_ALLOWED","").split(",")))
-          last, cmds = 0, []
-          for u in data.get("result", []):
-              last = max(last, u["update_id"])
-              msg = u.get("message") or u.get("channel_post") or {}
-              text = (msg.get("text") or "").strip()
-              chat = str((msg.get("chat") or {}).get("id") or "")
-              if not text or not chat: continue
-              if allowed and chat not in allowed: continue
-              low = text.lower()
-              if low.startswith("boat"):
-                  cmd = text.split(",",1)[1].strip() if "," in text else text[4:].strip()
-                  cmd = cmd or "make money anywhere today"
-              else:
-                  cmd = text
-              cmds.append({"cmd": cmd, "chat": chat})
-          pathlib.Path(".boat/tg_offset").write_text(str(last + 1))
-          pathlib.Path(".boat/commands.json").write_text(json.dumps(cmds))
-          print(f"found {len(cmds)} messages, offset={last+1}")
-          PY
+          echo "=== EXPECTED FILES CHECK ==="
+          for f in main.py bot.py requirements.txt .env .env.example README.md boat.db \
+                   boat/__init__.py boat/memory.py boat/planner.py boat/brain.py boat/run_once.py \
+                   boat/tools/__init__.py boat/tools/shell_tool.py boat/tools/browser_tool.py \
+                   boat/tools/phone_tool.py boat/tools/gmail_tool.py boat/tools/momo_tool.py \
+                   boat/tools/github_tool.py boat/tools/social_tool.py boat/tools/telegram_tool.py \
+                   boat/triggers/__init__.py boat/triggers/telegram_trigger.py boat/triggers/whatsapp_trigger.py; do
+            if [ -e "$f" ]; then
+              size=$(wc -c < "$f" 2>/dev/null || echo "dir")
+              echo "PRESENT  | $f | bytes: $size"
+            else
+              echo "MISSING  | $f"
+            fi
+          done
 
-      - name: Run brain
-        if: hashFiles('.boat/commands.json') != ''
-        env:
-          BOAT_LLM_KEY:        ${{ secrets.BOAT_LLM_KEY }}
-          BOAT_LLM_BASE:       ${{ secrets.BOAT_LLM_BASE }}
-          BOAT_LLM_MODEL:      ${{ secrets.BOAT_LLM_MODEL }}
-          TELEGRAM_BOT_TOKEN:  ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ALLOWED:    ${{ secrets.TELEGRAM_ALLOWED }}
-          GITHUB_TOKEN:        ${{ secrets.BOAT_GH_TOKEN }}
-          GMAIL_USER:          ${{ secrets.GMAIL_USER }}
-          GMAIL_APP_PASSWORD:  ${{ secrets.GMAIL_APP_PASSWORD }}
-          PAY_MOMO:            ${{ secrets.PAY_MOMO }}
-          PAY_MOMO_NAME:       ${{ secrets.PAY_MOMO_NAME }}
-          BOAT_DAILY_GOAL:     "10"
-        run: |
-          python - <<'PY'
-          import json, os, subprocess, sys
-          try: cmds = json.load(open(".boat/commands.json"))
-          except Exception: cmds = []
-          if not cmds: sys.exit(0)
-          for c in cmds:
-              print(f"=== {c['cmd']!r} for {c['chat']}")
-              env = os.environ.copy()
-              env["BOAT_CMD"] = c["cmd"]
-              env["BOAT_CHAT"] = c["chat"]
-              r = subprocess.run(["python","-m","boat.run_once"], env=env)
-              print(f"    rc={r.returncode}")
-          PY
+          echo "=== WORKFLOWS CHECK ==="
+          ls -la .github/workflows 2>/dev/null || echo "No .github/workflows directory"
+          ls -la github 2>/dev/null || true
 
-      - name: Commit state
-        if: always()
+      - name: 3. Verify requirements.txt & boat.db
         run: |
-          git config user.name  "boat-bot"
-          git config user.email "boat@users.noreply.github.com"
-          git add -f boat.db .boat/tg_offset 2>/dev/null || true
-          if git diff --cached --quiet; then
-            echo "no change"
+          echo "=== REQUIREMENTS.TXT ==="
+          if [ -f requirements.txt ]; then
+            cat requirements.txt
+            python -m pip install --dry-run -r requirements.txt || true
           else
-            git commit -m "boat: state $(date -u +%FT%TZ)"
-            git pull --rebase --autostash origin "${{ github.ref_name }}" || true
-            git push origin "HEAD:${{ github.ref_name }}" || true
+            echo "No requirements.txt found"
           fi
+
+          echo "=== BOAT.DB CHECK ==="
+          if [ -f boat.db ]; then
+            python - <<'EOF'
+          import sqlite3
+          conn = sqlite3.connect("boat.db")
+          cur = conn.cursor()
+          tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+          print("SQLite tables in boat.db:", tables)
+          for t in tables:
+              cnt = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+              print(f"  - {t}: {cnt} rows")
+          conn.close()
+          EOF
+          else
+            echo "No boat.db found"
+          fi
+
+      - name: 4. Verify Python syntax & imports (skipping Telegram)
+        run: |
+          python - <<'EOF'
+          import importlib, pathlib, py_compile, sys
+
+          sys.path.insert(0, ".")
+          py_files = sorted(pathlib.Path("boat").rglob("*.py")) if pathlib.Path("boat").exists() else []
+          print(f"Found {len(py_files)} Python files under boat/")
+
+          for p in py_files:
+              try:
+                  py_compile.compile(str(p), doraise=True)
+                  print(f"SYNTAX OK | {p}")
+              except Exception as e:
+                  print(f"SYNTAX ERR | {p} -> {e}")
+
+          modules = [
+              "boat.memory",
+              "boat.planner",
+              "boat.tools",
+              "boat.tools.shell_tool",
+              "boat.tools.browser_tool",
+              "boat.tools.phone_tool",
+              "boat.tools.gmail_tool",
+              "boat.tools.momo_tool",
+              "boat.tools.github_tool",
+              "boat.tools.social_tool",
+              "boat.triggers.whatsapp_trigger",
+              "boat.brain",
+              "boat.run_once",
+          ]
+          for mod in modules:
+              try:
+                  importlib.import_module(mod)
+                  print(f"IMPORT OK | {mod}")
+              except Exception as e:
+                  print(f"IMPORT ERR | {mod} -> {e}")
+          EOF
