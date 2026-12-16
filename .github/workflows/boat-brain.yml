@@ -1,91 +1,118 @@
-name: BOAT brain
+name: BOAT verify - present
 
 on:
   workflow_dispatch:
-    inputs:
-      command:
-        description: "Boat, do ..."
-        required: true
-        default: "make money anywhere today"
-      chat_id:
-        description: "Telegram chat_id (leave blank to use TELEGRAM_ALLOWED)"
-        required: false
-  repository_dispatch:
-    types: [boat-command]
 
 permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: boat-brain
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  think:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install dependencies
+      - name: 1. Verify environment & workspace
         run: |
-          python -m pip install --upgrade pip
+          echo "=== DATE & PATH ==="
+          date -u
+          pwd
+          echo "=== PYTHON & PIP ==="
+          python --version
+          pip --version
+          pip list
+          echo "=== ROOT & TOP-LEVEL TREE ==="
+          ls -la
+          find . -maxdepth 3 -not -path '*/.*' -o -path './.github*' -o -path './.boat*' | sort
+
+      - name: 2. Verify expected files & workflows
+        run: |
+          echo "=== EXPECTED FILES CHECK ==="
+          for f in main.py bot.py requirements.txt .env .env.example README.md boat.db \
+                   boat/__init__.py boat/memory.py boat/planner.py boat/brain.py boat/run_once.py \
+                   boat/tools/__init__.py boat/tools/shell_tool.py boat/tools/browser_tool.py \
+                   boat/tools/phone_tool.py boat/tools/gmail_tool.py boat/tools/momo_tool.py \
+                   boat/tools/github_tool.py boat/tools/social_tool.py boat/tools/telegram_tool.py \
+                   boat/triggers/__init__.py boat/triggers/telegram_trigger.py boat/triggers/whatsapp_trigger.py; do
+            if [ -e "$f" ]; then
+              size=$(wc -c < "$f" 2>/dev/null || echo "dir")
+              echo "PRESENT  | $f | bytes: $size"
+            else
+              echo "MISSING  | $f"
+            fi
+          done
+
+          echo "=== WORKFLOWS CHECK ==="
+          ls -la .github/workflows 2>/dev/null || echo "No .github/workflows directory"
+          ls -la github 2>/dev/null || true
+
+      - name: 3. Verify requirements.txt & boat.db
+        run: |
+          echo "=== REQUIREMENTS.TXT ==="
           if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
+            cat requirements.txt
+            python -m pip install --dry-run -r requirements.txt || true
           else
-            pip install httpx playwright
+            echo "No requirements.txt found"
           fi
-          python -m playwright install --with-deps chromium || true
 
-      - name: Resolve command
-        id: cmd
-        run: |
-          CMD="${{ github.event.inputs.command || github.event.client_payload.command || 'make money anywhere today' }}"
-          CHAT="${{ github.event.inputs.chat_id || github.event.client_payload.chat_id || secrets.TELEGRAM_ALLOWED }}"
-          echo "command=$CMD" >> "$GITHUB_OUTPUT"
-          echo "chat_id=$CHAT" >> "$GITHUB_OUTPUT"
-          echo "Will run: $CMD"
-          echo "Will reply to: $CHAT"
-
-      - name: Run BOAT
-        env:
-          BOAT_LLM_BASE:         ${{ secrets.BOAT_LLM_BASE }}
-          BOAT_LLM_KEY:          ${{ secrets.BOAT_LLM_KEY }}
-          BOAT_LLM_MODEL:        ${{ secrets.BOAT_LLM_MODEL }}
-          TELEGRAM_BOT_TOKEN:    ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ALLOWED:      ${{ secrets.TELEGRAM_ALLOWED }}
-          GITHUB_TOKEN:          ${{ secrets.BOAT_GH_TOKEN }}
-          GMAIL_USER:            ${{ secrets.GMAIL_USER }}
-          GMAIL_APP_PASSWORD:    ${{ secrets.GMAIL_APP_PASSWORD }}
-          MOMO_BASE_URL:         ${{ secrets.MOMO_BASE_URL }}
-          MOMO_SUBSCRIPTION_KEY: ${{ secrets.MOMO_SUBSCRIPTION_KEY }}
-          PAY_MOMO:              ${{ secrets.PAY_MOMO }}
-          PAY_MOMO_NAME:         ${{ secrets.PAY_MOMO_NAME }}
-          BOAT_DAILY_GOAL:       "10"
-          BOAT_CMD:              ${{ steps.cmd.outputs.command }}
-          BOAT_CHAT:             ${{ steps.cmd.outputs.chat_id }}
-        run: python -m boat.run_once
-
-      - name: Commit memory
-        if: always()
-        run: |
-          git config user.name  "boat-bot"
-          git config user.email "boat@users.noreply.github.com"
-          git add -f boat.db 2>/dev/null || true
-          if git diff --cached --quiet; then
-            echo "no memory change"
+          echo "=== BOAT.DB CHECK ==="
+          if [ -f boat.db ]; then
+            python - <<'EOF'
+          import sqlite3
+          conn = sqlite3.connect("boat.db")
+          cur = conn.cursor()
+          tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+          print("SQLite tables in boat.db:", tables)
+          for t in tables:
+              cnt = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+              print(f"  - {t}: {cnt} rows")
+          conn.close()
+          EOF
           else
-            git commit -m "boat: memory"
-            git pull --rebase --autostash origin "${{ github.ref_name }}" || true
-            git push origin "HEAD:${{ github.ref_name }}" || true
+            echo "No boat.db found"
           fi
+
+      - name: 4. Verify Python syntax & imports (skipping Telegram)
+        run: |
+          python - <<'EOF'
+          import importlib, pathlib, py_compile, sys
+
+          sys.path.insert(0, ".")
+          py_files = sorted(pathlib.Path("boat").rglob("*.py")) if pathlib.Path("boat").exists() else []
+          print(f"Found {len(py_files)} Python files under boat/")
+
+          for p in py_files:
+              try:
+                  py_compile.compile(str(p), doraise=True)
+                  print(f"SYNTAX OK | {p}")
+              except Exception as e:
+                  print(f"SYNTAX ERR | {p} -> {e}")
+
+          modules = [
+              "boat.memory",
+              "boat.planner",
+              "boat.tools",
+              "boat.tools.shell_tool",
+              "boat.tools.browser_tool",
+              "boat.tools.phone_tool",
+              "boat.tools.gmail_tool",
+              "boat.tools.momo_tool",
+              "boat.tools.github_tool",
+              "boat.tools.social_tool",
+              "boat.triggers.whatsapp_trigger",
+              "boat.brain",
+              "boat.run_once",
+          ]
+          for mod in modules:
+              try:
+                  importlib.import_module(mod)
+                  print(f"IMPORT OK | {mod}")
+              except Exception as e:
+                  print(f"IMPORT ERR | {mod} -> {e}")
+          EOF
