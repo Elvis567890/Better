@@ -13,6 +13,10 @@ class JobOffer(BaseModel):
 class Decision(BaseModel):
     accept: bool
 
+@app.get("/")
+def root():
+    return {"ok": True, "service": "better-me", **me.status_summary()}
+
 @app.get("/health")
 def health():
     return {"ok": True, "service": "better-me"}
