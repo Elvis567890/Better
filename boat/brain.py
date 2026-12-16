@@ -1,240 +1,118 @@
-"""BOAT brain: chat-first loop with self-healing."""
-import asyncio
-import json
-import logging
-import os
-import time
-import uuid
+name: BOAT verify - present
 
-from .memory import Memory
-from .planner import Planner
-from .tools import call_tool, tool_specs, load_all
+on:
+  workflow_dispatch:
 
-log = logging.getLogger("boat.brain")
+permissions:
+  contents: read
 
-BATCH = 4
-MAX_ITER = 20
-DEFAULT_CHAT = (os.environ.get("TELEGRAM_ALLOWED", "").split(",")[0]
-                .strip() or "")
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-def _resolve_chat(reply_to):
-    return str(reply_to).strip() if reply_to else DEFAULT_CHAT
+      - name: 1. Verify environment & workspace
+        run: |
+          echo "=== DATE & PATH ==="
+          date -u
+          pwd
+          echo "=== PYTHON & PIP ==="
+          python --version
+          pip --version
+          pip list
+          echo "=== ROOT & TOP-LEVEL TREE ==="
+          ls -la
+          find . -maxdepth 3 -not -path '*/.*' -o -path './.github*' -o -path './.boat*' | sort
 
+      - name: 2. Verify expected files & workflows
+        run: |
+          echo "=== EXPECTED FILES CHECK ==="
+          for f in main.py bot.py requirements.txt .env .env.example README.md boat.db \
+                   boat/__init__.py boat/memory.py boat/planner.py boat/brain.py boat/run_once.py \
+                   boat/tools/__init__.py boat/tools/shell_tool.py boat/tools/browser_tool.py \
+                   boat/tools/phone_tool.py boat/tools/gmail_tool.py boat/tools/momo_tool.py \
+                   boat/tools/github_tool.py boat/tools/social_tool.py boat/tools/telegram_tool.py \
+                   boat/triggers/__init__.py boat/triggers/telegram_trigger.py boat/triggers/whatsapp_trigger.py; do
+            if [ -e "$f" ]; then
+              size=$(wc -c < "$f" 2>/dev/null || echo "dir")
+              echo "PRESENT  | $f | bytes: $size"
+            else
+              echo "MISSING  | $f"
+            fi
+          done
 
-def _norm_step(s):
-    if isinstance(s, dict):
-        if "tool" in s and isinstance(s["tool"], str):
-            return s
-        if "tool_name" in s:
-            return {"tool": s["tool_name"], "args": s.get("args") or {}}
-        if "name" in s and "args" in s:
-            return {"tool": s["name"], "args": s.get("args") or {}}
-        for k, v in s.items():
-            if isinstance(v, str) and "." in v:
-                return {"tool": v, "args": {}}
-        return {"tool": None, "args": s}
-    if isinstance(s, str):
-        return {"tool": s.strip(), "args": {}}
-    return {"tool": None, "args": {}}
+          echo "=== WORKFLOWS CHECK ==="
+          ls -la .github/workflows 2>/dev/null || echo "No .github/workflows directory"
+          ls -la github 2>/dev/null || true
 
+      - name: 3. Verify requirements.txt & boat.db
+        run: |
+          echo "=== REQUIREMENTS.TXT ==="
+          if [ -f requirements.txt ]; then
+            cat requirements.txt
+            python -m pip install --dry-run -r requirements.txt || true
+          else
+            echo "No requirements.txt found"
+          fi
 
-class Boat:
-    def __init__(self, memory=None, planner=None):
-        load_all()
-        self.memory = memory or Memory()
-        self.planner = planner or Planner()
+          echo "=== BOAT.DB CHECK ==="
+          if [ -f boat.db ]; then
+            python - <<'EOF'
+          import sqlite3
+          conn = sqlite3.connect("boat.db")
+          cur = conn.cursor()
+          tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+          print("SQLite tables in boat.db:", tables)
+          for t in tables:
+              cnt = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+              print(f"  - {t}: {cnt} rows")
+          conn.close()
+          EOF
+          else
+            echo "No boat.db found"
+          fi
 
-    async def handle(self, command, source="github", reply_to=None):
-        chat = _resolve_chat(reply_to)
-        log.info("handle cmd=%r chat=%r", command, chat)
-        self.memory.add_chat("owner", command)
-        history = self.memory.recent_chat(12)
-        try:
-            decision = await self.planner.classify(command, history)
-        except Exception as e:
-            log.exception("classify failed")
-            decision = {"mode": "chat",
-                        "reply": f"Couldn't think: {e}"}
-        mode = decision.get("mode", "chat")
-        reply = decision.get("reply", "") or "(thinking...)"
-        await self._say(chat, reply)
-        self.memory.add_chat("boat", reply)
-        if mode == "chat":
-            return {"mode": "chat", "reply": reply, "chat": chat}
-        if mode == "confirm":
-            return await self._handle_confirm(decision, chat)
-        task = decision.get("task") or command
-        return await self._execute(task, source=source, reply_to=chat)
+      - name: 4. Verify Python syntax & imports (skipping Telegram)
+        run: |
+          python - <<'EOF'
+          import importlib, pathlib, py_compile, sys
 
-    async def _handle_confirm(self, decision, chat):
-        action = (decision.get("confirm_action") or "").strip().lower()
-        if action.startswith("yes"):
-            client = action.split(" ", 1)[1].strip() if " " in action else ""
-            try:
-                r = await call_tool("payments.owner_confirm",
-                                    {"client": client})
-            except Exception as e:
-                r = {"ok": False, "error": str(e)}
-            await self._say(chat, f"Confirmed: {r}")
-            return {"mode": "confirm", "result": r}
-        if action.startswith("no"):
-            client = action.split(" ", 1)[1].strip() if " " in action else ""
-            try:
-                r = await call_tool("payments.owner_reject",
-                                    {"client": client})
-            except Exception as e:
-                r = {"ok": False, "error": str(e)}
-            await self._say(chat, f"Rejected: {r}")
-            return {"mode": "confirm", "result": r}
-        return {"mode": "confirm",
-                "result": {"ok": False, "reason": "unrecognized"}}
+          sys.path.insert(0, ".")
+          py_files = sorted(pathlib.Path("boat").rglob("*.py")) if pathlib.Path("boat").exists() else []
+          print(f"Found {len(py_files)} Python files under boat/")
 
-    async def _execute(self, command, source, reply_to):
-        mid = uuid.uuid4().hex[:10]
-        self.memory.create_mission(mid, command, source)
-        mission = {"id": mid, "command": command, "steps_done": [],
-                   "pivots": 0, "status": "scanning"}
-        try:
-            scan = await self.planner.scan(
-                command, self.memory.recent_context())
-        except Exception as e:
-            scan = {"error": str(e)}
-        mission["scan"] = scan
-        try:
-            decision = await self.planner.decide(
-                command, scan, tool_specs())
-        except Exception as e:
-            return self._finish(mid, "planning_failed",
-                                {"error": str(e)}, reply_to)
-        plan = [_norm_step(s) for s in (decision.get("steps") or []) if s]
-        plan = [s for s in plan if s.get("tool")][:BATCH]
-        if not plan:
-            await self._say(reply_to,
-                            "No steps produced. Try 'just do it'.")
-            return self._finish(mid, "no_plan", {}, reply_to)
-        results_all = []
-        for it in range(MAX_ITER):
-            if not plan:
-                break
-            self.memory.update_mission(mid, status="acting")
-            results = await asyncio.gather(
-                *[self._run_step(s) for s in plan],
-                return_exceptions=True)
-            norm = [r if isinstance(r, dict) else {"error": str(r)}
-                    for r in results]
-            results_all.extend(norm)
-            for s, r in zip(plan, norm):
-                mission["steps_done"].append({
-                    "tool": s.get("tool"), "ok": r.get("ok", True)})
-            failed = [r for r in norm if not r.get("ok", True)]
-            if failed and it < MAX_ITER - 1:
-                healed = []
-                for f in failed:
-                    try:
-                        h = await call_tool("self.auto_heal", {
-                            "failed_step": {"tool": f.get("tool"),
-                                            "args": f.get("args", {})},
-                            "error": str(f.get("error", "")),
-                            "mission_context": {"command": command}})
-                        if h.get("healed"):
-                            healed.extend(h.get("next_steps", []))
-                    except Exception as e:
-                        log.warning("auto_heal failed: %s", e)
-                if healed:
-                    await self._say(reply_to,
-                                    f"Attempt {it+1} failed. "
-                                    f"Self-healing and retrying.")
-                    plan = [_norm_step(s) for s in healed if s]
-                    plan = [s for s in plan if s.get("tool")][:BATCH]
-                    continue
-                try:
-                    rep = await self.planner.repair(
-                        command, mission, failed, tool_specs())
-                except Exception as e:
-                    rep = {"give_up": True, "reason": str(e)}
-                rep_plan = [_norm_step(s)
-                            for s in (rep.get("steps") or []) if s]
-                rep_plan = [s for s in rep_plan if s.get("tool")][:BATCH]
-                if rep_plan:
-                    plan = rep_plan
-                    continue
-                if rep.get("give_up"):
-                    return self._finish(
-                        mid, "blocked",
-                        {"reason": rep.get("reason"),
-                         "results": results_all}, reply_to)
-            try:
-                nxt = await self.planner.next(
-                    command, mission, norm, tool_specs())
-            except Exception as e:
-                nxt = {"done": True, "summary": f"planner error: {e}"}
-            if nxt.get("ask"):
-                try:
-                    await call_tool("telegram.ask", {
-                        "chat_id": str(reply_to),
-                        "question": nxt["ask"], "mission_id": mid})
-                except Exception:
-                    pass
-                return self._finish(mid, "awaiting_input",
-                                    {"question": nxt["ask"]}, reply_to)
-            if nxt.get("pivot"):
-                mission["pivots"] += 1
-                try:
-                    piv = await self.planner.pivot(
-                        command, mission, tool_specs())
-                except Exception as e:
-                    piv = {"steps": [], "error": str(e)}
-                plan = [_norm_step(s)
-                        for s in (piv.get("steps") or []) if s]
-                plan = [s for s in plan if s.get("tool")][:BATCH]
-                continue
-            if nxt.get("done"):
-                return self._finish(
-                    mid, "done",
-                    {"summary": nxt.get("summary", ""),
-                     "results": results_all}, reply_to)
-            plan = [_norm_step(s)
-                    for s in (nxt.get("steps") or []) if s]
-            plan = [s for s in plan if s.get("tool")][:BATCH]
-        return self._finish(mid, "max_iterations",
-                            {"results": results_all}, reply_to)
+          for p in py_files:
+              try:
+                  py_compile.compile(str(p), doraise=True)
+                  print(f"SYNTAX OK | {p}")
+              except Exception as e:
+                  print(f"SYNTAX ERR | {p} -> {e}")
 
-    async def _run_step(self, step):
-        if not isinstance(step, dict):
-            return {"tool": None, "ok": False,
-                    "error": "not a dict"}
-        name = step.get("tool")
-        args = step.get("args") or {}
-        if not name:
-            return {"tool": None, "ok": False, "error": "no tool"}
-        t0 = time.time()
-        try:
-            res = await call_tool(name, args)
-            return {"tool": name, "ok": True, "args": args,
-                    "ms": int((time.time() - t0) * 1000),
-                    "result": res}
-        except Exception as e:
-            log.exception("tool %s failed", name)
-            return {"tool": name, "ok": False, "error": str(e),
-                    "args": args,
-                    "ms": int((time.time() - t0) * 1000)}
-
-    async def _say(self, chat_id, text):
-        chat = _resolve_chat(chat_id)
-        log.info("BOAT> %s", text)
-        if not chat:
-            return
-        try:
-            await call_tool("telegram.send",
-                            {"chat_id": str(chat), "text": text})
-        except Exception as e:
-            log.warning("telegram send failed: %s", e)
-
-    def _finish(self, mid, status, payload, reply_to):
-        self.memory.update_mission(mid, status=status)
-        summary = json.dumps(payload)[:900]
-        self.memory.add_chat("boat", f"[{status}] {summary}")
-        asyncio.create_task(self._say(reply_to,
-                                      f"[{status}] {summary}"))
-        return {"mission_id": mid, "status": status, **payload}
+          modules = [
+              "boat.memory",
+              "boat.planner",
+              "boat.tools",
+              "boat.tools.shell_tool",
+              "boat.tools.browser_tool",
+              "boat.tools.phone_tool",
+              "boat.tools.gmail_tool",
+              "boat.tools.momo_tool",
+              "boat.tools.github_tool",
+              "boat.tools.social_tool",
+              "boat.triggers.whatsapp_trigger",
+              "boat.brain",
+              "boat.run_once",
+          ]
+          for mod in modules:
+              try:
+                  importlib.import_module(mod)
+                  print(f"IMPORT OK | {mod}")
+              except Exception as e:
+                  print(f"IMPORT ERR | {mod} -> {e}")
+          EOF
