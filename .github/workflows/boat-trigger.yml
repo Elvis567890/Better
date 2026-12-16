@@ -1,4 +1,4 @@
-name: BOAT + Better Me - build on existing
+name: Better Me - make it real
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 jobs:
-  build-better-me:
+  make-real:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 1. Add missing dependencies & Better Me files (leave existing intact)
+      - name: Write missing Better Me & Render web files
         run: |
           mkdir -p boat/tools boat/triggers
 
@@ -38,128 +38,178 @@ jobs:
             cat > boat/better_me.py <<'EOF'
           import os, sqlite3, time
 
-          FORBIDDEN_MONEY_WORDS = (
+          BLOCKED_MONEY_PIN_PASS = (
               "withdraw", "withdrawal", "send money", "transfer funds",
-              "pin ", "my pin", "password", "passcode", "seed phrase", "private key"
+              "my pin", "enter pin", "bank pin", "momo pin",
+              "password", "passcode", "seed phrase", "private key"
           )
-          FAKE_ACCOUNT_WORDS = (
-              "fake gmail", "new gmail", "burner gmail", "alt gmail",
-              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number for whatsapp"
+          BLOCKED_FAKE_ACCOUNTS = (
+              "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
+              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
           )
 
-          class BetterMeGuard:
+          class BetterMe:
               def __init__(self, db_path=None):
                   self.db_path = db_path or os.environ.get("BOAT_DB", "boat.db")
                   self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                  self.conn.row_factory = sqlite3.Row
                   self.conn.execute("""
                       CREATE TABLE IF NOT EXISTS approvals(
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        job_summary TEXT,
-                        action_type TEXT,
+                        title TEXT NOT NULL,
+                        details TEXT DEFAULT '',
+                        kind TEXT DEFAULT 'job',
                         status TEXT DEFAULT 'pending',
-                        created REAL,
-                        decided REAL
+                        created_at REAL NOT NULL,
+                        decided_at REAL
                       )
                   """)
                   self.conn.commit()
 
-              def check_policy(self, text: str):
-                  low = f" {(text or '').lower()} "
-                  if any(w in low for w in FORBIDDEN_MONEY_WORDS):
-                      return {"allowed": False, "reason": "Blocked by Better Me: never touches PIN, passwords, or money withdrawals."}
-                  if any(w in low for w in FAKE_ACCOUNT_WORDS):
-                      return {"allowed": False, "reason": "Blocked by Better Me: never creates fake Gmail or WhatsApp accounts; uses only your one real account."}
-                  return {"allowed": True, "reason": "Passed Better Me safety check."}
+              def evaluate_request(self, text: str):
+                  low = f" {(text or '').strip().lower()} "
+                  if any(k in low for k in BLOCKED_MONEY_PIN_PASS):
+                      return {
+                          "allowed": False,
+                          "requires_approval": False,
+                          "reason": "Better Me rule: never touches PIN, passwords, or money withdrawals."
+                      }
+                  if any(k in low for k in BLOCKED_FAKE_ACCOUNTS):
+                      return {
+                          "allowed": False,
+                          "requires_approval": False,
+                          "reason": "Better Me rule: never creates fake Gmail or WhatsApp accounts; uses only your one real account."
+                      }
+                  return {
+                      "allowed": True,
+                      "requires_approval": True,
+                      "reason": "Allowed under safety rules; requires boss approval before accepting or executing."
+                  }
 
-              def request_job_approval(self, job_summary: str, action_type: str = "job") -> int:
+              def queue_approval(self, title: str, details: str = "", kind: str = "job") -> int:
                   now = time.time()
                   cur = self.conn.execute(
-                      "INSERT INTO approvals(job_summary, action_type, status, created) VALUES(?,?, 'pending', ?)",
-                      (job_summary[:500], action_type, now)
+                      "INSERT INTO approvals(title, details, kind, status, created_at) VALUES(?,?,?,'pending',?)",
+                      (title[:300], details[:2000], kind, now)
                   )
                   self.conn.commit()
                   return int(cur.lastrowid)
 
-              def approve_job(self, approval_id: int, approved: bool):
-                  status = "approved" if approved else "rejected"
+              def list_approvals(self, status: str = None):
+                  if status:
+                      rows = self.conn.execute(
+                          "SELECT * FROM approvals WHERE status=? ORDER BY id DESC", (status,)
+                      ).fetchall()
+                  else:
+                      rows = self.conn.execute("SELECT * FROM approvals ORDER BY id DESC").fetchall()
+                  return [dict(r) for r in rows]
+
+              def decide_approval(self, approval_id: int, accept: bool):
+                  status = "accepted" if accept else "declined"
                   self.conn.execute(
-                      "UPDATE approvals SET status=?, decided=? WHERE id=?",
+                      "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
                       (status, time.time(), int(approval_id))
                   )
                   self.conn.commit()
-                  return status
+                  row = self.conn.execute("SELECT * FROM approvals WHERE id=?", (int(approval_id),)).fetchone()
+                  return dict(row) if row else {"id": approval_id, "status": status}
 
-              def verification_report(self):
+              def status_summary(self):
                   pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
+                  accepted = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='accepted'").fetchone()[0]
                   return {
                       "employee": "Better Me",
-                      "mode": "24-hour digital employee (verify-first)",
-                      "single_real_account_only": True,
+                      "role": "24-hour digital employee",
+                      "real_account_only": True,
                       "no_fake_gmail_whatsapp": True,
                       "no_pin_password_withdrawal": True,
-                      "ask_before_accepting_job": True,
-                      "pending_approvals": pending,
+                      "asks_before_accepting_job": True,
+                      "pending_jobs": pending,
+                      "accepted_jobs": accepted,
                   }
           EOF
-            echo "ADDED | boat/better_me.py"
-          else
-            echo "KEPT  | boat/better_me.py"
           fi
 
           if [ ! -f boat/web_app.py ]; then
             cat > boat/web_app.py <<'EOF'
           from fastapi import FastAPI
-          from .better_me import BetterMeGuard
+          from pydantic import BaseModel
+          from .better_me import BetterMe
 
-          app = FastAPI(title="Better Me / BOAT")
-          guard = BetterMeGuard()
+          app = FastAPI(title="Better Me Employee API")
+          me = BetterMe()
 
-          @app.get("/")
-          def root():
-              return guard.verification_report()
+          class JobOffer(BaseModel):
+              title: str
+              details: str = ""
+              kind: str = "job"
+
+          class Decision(BaseModel):
+              accept: bool
 
           @app.get("/health")
           def health():
-              return {"ok": True, "service": "better-me-boat"}
+              return {"ok": True, "service": "better-me"}
+
+          @app.get("/status")
+          def status():
+              return me.status_summary()
+
+          @app.post("/jobs/offer")
+          def offer_job(offer: JobOffer):
+              check = me.evaluate_request(f"{offer.title} {offer.details}")
+              if not check["allowed"]:
+                  return {"accepted": False, "blocked": True, **check}
+              approval_id = me.queue_approval(offer.title, offer.details, offer.kind)
+              return {
+                  "accepted": False,
+                  "waiting_for_boss": True,
+                  "approval_id": approval_id,
+                  "message": f"Job '{offer.title}' queued (id={approval_id}). Waiting for boss approval.",
+                  **check,
+              }
+
+          @app.get("/approvals")
+          def approvals(status: str | None = None):
+              return {"approvals": me.list_approvals(status)}
+
+          @app.post("/approvals/{approval_id}/decide")
+          def decide(approval_id: int, body: Decision):
+              updated = me.decide_approval(approval_id, body.accept)
+              return {"ok": True, "approval": updated}
           EOF
-            echo "ADDED | boat/web_app.py"
-          else
-            echo "KEPT  | boat/web_app.py"
           fi
 
           if [ ! -f app.py ]; then
             cat > app.py <<'EOF'
           from boat.web_app import app
           EOF
-            echo "ADDED | app.py"
-          else
-            echo "KEPT  | app.py"
           fi
 
-      - name: 2. Verify syntax, Better Me rules, and database
+      - name: Install & smoke-test Better Me app
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           python - <<'EOF'
-          import pathlib, py_compile, sys
-          sys.path.insert(0, ".")
+          from fastapi.testclient import TestClient
+          from app import app
 
-          for p in sorted(pathlib.Path("boat").rglob("*.py")):
-              py_compile.compile(str(p), doraise=True)
-              print("SYNTAX OK:", p)
-
-          from boat.better_me import BetterMeGuard
-          g = BetterMeGuard()
-          assert g.check_policy("withdraw money with my pin")["allowed"] is False
-          assert g.check_policy("create a fake gmail account")["allowed"] is False
-          assert g.check_policy("organize project docs and check status")["allowed"] is True
-          print("BETTER ME GUARD CHECKS OK:", g.verification_report())
+          client = TestClient(app)
+          assert client.get("/health").status_code == 200
+          bad = client.post("/jobs/offer", json={"title": "Withdraw funds using PIN"})
+          assert bad.json()["blocked"] is True
+          good = client.post("/jobs/offer", json={"title": "Data cleanup task", "details": "Clean CSV"})
+          aid = good.json()["approval_id"]
+          assert good.json()["waiting_for_boss"] is True
+          dec = client.post(f"/approvals/{aid}/decide", json={"accept": True})
+          assert dec.json()["approval"]["status"] == "accepted"
+          print("SMOKE TEST PASSED")
           EOF
 
-      - name: 3. Commit additions if any
+      - name: Commit and push changes
         run: |
           git config user.name  "boat-bot"
           git config user.email "boat@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "boat: add Better Me guardrails and web entry"
+          git diff --cached --quiet || git commit -m "feat(better-me): add approval guardrails and Render web app"
           git push
