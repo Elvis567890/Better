@@ -1,31 +1,5 @@
-import os, re, sqlite3, time
-
-BLOCKED_MONEY_PIN_PASS = (
-    "withdraw", "withdrawal", "send money", "transfer funds",
-    "my pin", "enter pin", "bank pin", "momo pin",
-    "password", "passcode", "seed phrase", "private key"
-)
-BLOCKED_FAKE_ACCOUNTS = (
-    "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
-    "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
-)
-
-def parse_money_goal(text: str, default_currency: str = "USD"):
-    raw = text or ""
-    m = re.search(r"(?:\$|usd|eur|gbp|rwf|ugx|kes)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(usd|eur|gbp|rwf|ugx|kes|\$)?", raw, re.I)
-    amount = 0.0
-    currency = default_currency.upper()
-    if m:
-        try:
-            amount = float(m.group(1).replace(",", ""))
-        except ValueError:
-            amount = 0.0
-        sym = (m.group(2) or "").strip()
-        if sym == "$":
-            currency = "USD"
-        elif sym:
-            currency = sym.upper()
-    return amount, currency
+import os, sqlite3, time
+from .goal_engine import is_policy_safe
 
 class BetterMe:
     def __init__(self, db_path=None):
@@ -44,56 +18,67 @@ class BetterMe:
             )
         """)
         self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS income_goals(
+            CREATE TABLE IF NOT EXISTS goal_runs(
               id INTEGER PRIMARY KEY AUTOINCREMENT,
-              command_text TEXT NOT NULL,
-              target_amount REAL NOT NULL,
-              currency TEXT NOT NULL,
-              worldwide INTEGER NOT NULL DEFAULT 1,
-              status TEXT NOT NULL DEFAULT 'active',
+              goal_text TEXT NOT NULL,
+              mode TEXT NOT NULL,
+              target_amount REAL NOT NULL DEFAULT 0,
+              currency TEXT NOT NULL DEFAULT 'USD',
+              timeframe TEXT NOT NULL DEFAULT 'open-ended',
+              questions_json TEXT NOT NULL DEFAULT '[]',
+              findings_json TEXT NOT NULL DEFAULT '[]',
+              status TEXT NOT NULL DEFAULT 'exploring',
               created_at REAL NOT NULL
             )
         """)
         self.conn.commit()
 
     def evaluate_request(self, text: str):
-        low = f" {(text or '').strip().lower()} "
-        if any(k in low for k in BLOCKED_MONEY_PIN_PASS):
+        allowed, reason = is_policy_safe(text)
+        if not allowed:
             return {
                 "allowed": False,
                 "requires_approval": False,
-                "reason": "Better Me rule: never touches PIN, passwords, or money withdrawals."
-            }
-        if any(k in low for k in BLOCKED_FAKE_ACCOUNTS):
-            return {
-                "allowed": False,
-                "requires_approval": False,
-                "reason": "Better Me rule: never creates fake Gmail or WhatsApp accounts; uses only your one real account."
+                "reason": reason,
             }
         return {
             "allowed": True,
             "requires_approval": True,
-            "reason": "Allowed under safety rules; requires boss approval before accepting or executing."
+            "reason": "Allowed under safety rules; requires your approval before taking action.",
         }
 
-    def set_income_goal(self, command_text: str, target_amount: float, currency: str = "USD", worldwide: bool = True) -> int:
+    def record_goal_run(
+        self,
+        goal_text: str,
+        mode: str,
+        target_amount: float,
+        currency: str,
+        timeframe: str,
+        questions_json: str,
+        findings_json: str,
+    ) -> int:
         now = time.time()
         cur = self.conn.execute(
-            "INSERT INTO income_goals(command_text, target_amount, currency, worldwide, status, created_at) VALUES(?,?,?,?, 'active', ?)",
-            (command_text[:400], float(target_amount), currency.upper()[:8], 1 if worldwide else 0, now)
+            """
+            INSERT INTO goal_runs(
+              goal_text, mode, target_amount, currency, timeframe,
+              questions_json, findings_json, status, created_at
+            ) VALUES(?,?,?,?,?,?,?,'exploring',?)
+            """,
+            (goal_text[:500], mode, float(target_amount), currency[:8], timeframe[:64], questions_json, findings_json, now),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def active_goal(self):
-        row = self.conn.execute("SELECT * FROM income_goals ORDER BY id DESC LIMIT 1").fetchone()
+    def latest_goal_run(self):
+        row = self.conn.execute("SELECT * FROM goal_runs ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
-    def queue_approval(self, title: str, details: str = "", kind: str = "job") -> int:
+    def queue_approval(self, title: str, details: str = "", kind: str = "goal_action") -> int:
         now = time.time()
         cur = self.conn.execute(
             "INSERT INTO approvals(title, details, kind, status, created_at) VALUES(?,?,?,'pending',?)",
-            (title[:300], details[:2000], kind, now)
+            (title[:300], details[:2000], kind, now),
         )
         self.conn.commit()
         return int(cur.lastrowid)
@@ -111,7 +96,7 @@ class BetterMe:
         status = "accepted" if accept else "declined"
         self.conn.execute(
             "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
-            (status, time.time(), int(approval_id))
+            (status, time.time(), int(approval_id)),
         )
         self.conn.commit()
         row = self.conn.execute("SELECT * FROM approvals WHERE id=?", (int(approval_id),)).fetchone()
@@ -120,16 +105,16 @@ class BetterMe:
     def status_summary(self):
         pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
         accepted = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='accepted'").fetchone()[0]
-        goal = self.active_goal()
+        latest = self.latest_goal_run()
         return {
             "employee": "Better Me",
-            "role": "24-hour digital employee",
-            "worldwide_search_enabled": True,
+            "role": "24-hour goal-driven digital employee",
+            "mode": "dynamic_goal_and_experimentation",
             "real_account_only": True,
             "no_fake_gmail_whatsapp": True,
             "no_pin_password_withdrawal": True,
             "asks_before_accepting_job": True,
-            "active_income_goal": goal,
+            "latest_goal": latest,
             "pending_jobs": pending,
             "accepted_jobs": accepted,
         }

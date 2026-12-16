@@ -1,9 +1,10 @@
+import json
 import os
 import httpx
 from fastapi import FastAPI, Request
 from pydantic import BaseModel
-from .better_me import BetterMe, parse_money_goal
-from .world_scout import search_worldwide_opportunities
+from .better_me import BetterMe
+from .goal_engine import discover_requirements, explore_open_web, parse_goal_brief
 
 app = FastAPI(title="Better Me Employee API")
 me = BetterMe()
@@ -11,8 +12,7 @@ me = BetterMe()
 class JobOffer(BaseModel):
     title: str
     details: str = ""
-    kind: str = "job"
-    worldwide: bool = True
+    kind: str = "goal"
 
 class Decision(BaseModel):
     accept: bool
@@ -36,39 +36,61 @@ async def _send_telegram(chat_id: str | int | None, text: str):
     except Exception:
         return False
 
-def _release_worldwide_job(text: str, chat_id: str | int | None = None):
-    check = me.evaluate_request(text)
+def _pursue_goal(goal_text: str, chat_id: str | int | None = None):
+    check = me.evaluate_request(goal_text)
     if not check["allowed"]:
         return {"ok": False, "blocked": True, **check}
 
-    amount, currency = parse_money_goal(text, default_currency=os.environ.get("BETTER_ME_CURRENCY", "USD"))
-    goal_id = me.set_income_goal(text, target_amount=amount, currency=currency, worldwide=True)
-    leads = search_worldwide_opportunities(text, target_amount=amount, currency=currency, limit=5)
+    brief = parse_goal_brief(
+        goal_text,
+        default_currency=os.environ.get("BETTER_ME_CURRENCY", "USD"),
+    )
+    findings = explore_open_web(brief, limit=5)
+    questions = discover_requirements(brief, findings)
 
-    queued_ids = []
-    for lead in leads[:3]:
-        aid = me.queue_approval(
-            title=f"[Worldwide {amount:g} {currency}] {lead['title']}",
-            details=f"url={lead['url']} | notes={lead['notes']} | chat_id={chat_id or ''}",
-            kind="worldwide_job",
-        )
-        queued_ids.append(aid)
+    run_id = me.record_goal_run(
+        goal_text=brief["goal"],
+        mode=brief["mode"],
+        target_amount=brief["target_amount"],
+        currency=brief["currency"],
+        timeframe=brief["timeframe"],
+        questions_json=json.dumps(questions),
+        findings_json=json.dumps(findings),
+    )
+
+    approval_id = me.queue_approval(
+        title=f"Goal #{run_id}: {brief['goal']}",
+        details=f"timeframe={brief['timeframe']} | target={brief['target_amount']:g} {brief['currency']} | chat_id={chat_id or ''}",
+        kind="goal_execution",
+    )
 
     return {
         "ok": True,
         "blocked": False,
-        "goal_id": goal_id,
-        "target_amount": amount,
-        "currency": currency,
-        "worldwide": True,
-        "leads_found": len(leads),
-        "queued_approval_ids": queued_ids,
-        "top_leads": leads[:3],
-        "message": (
-            f"Released worldwide search for goal '{text}' "
-            f"(target={amount:g} {currency}). Queued {len(queued_ids)} jobs for boss approval: {queued_ids}"
-        ),
+        "run_id": run_id,
+        "approval_id": approval_id,
+        "brief": brief,
+        "research_findings": findings,
+        "what_i_need_from_you": questions,
     }
+
+def _format_goal_reply(res: dict) -> str:
+    if res.get("blocked"):
+        return f"Blocked by safety rule: {res.get('reason')}"
+    brief = res["brief"]
+    lines = [
+        f"Goal #{res['run_id']} started ({brief['timeframe']}): {brief['goal']}",
+    ]
+    if brief["target_amount"] > 0:
+        lines.append(f"Target: {brief['target_amount']:g} {brief['currency']}")
+    lines.append(f"Approval needed to execute: #{res['approval_id']}")
+    lines.append("Initial open research:")
+    for item in res.get("research_findings", [])[:3]:
+        lines.append(f"- {item['title']} ({item['url']})")
+    lines.append("What I need from you to move forward:")
+    for q in res.get("what_i_need_from_you", []):
+        lines.append(f"? {q}")
+    return "\n".join(lines)
 
 @app.get("/")
 @app.head("/")
@@ -85,32 +107,15 @@ def status():
 
 @app.post("/jobs/offer")
 def offer_job(offer: JobOffer):
-    if offer.worldwide:
-        return _release_worldwide_job(f"{offer.title} {offer.details}".strip())
-    check = me.evaluate_request(f"{offer.title} {offer.details}")
-    if not check["allowed"]:
-        return {"accepted": False, "blocked": True, **check}
-    approval_id = me.queue_approval(offer.title, offer.details, offer.kind)
-    return {
-        "accepted": False,
-        "waiting_for_boss": True,
-        "approval_id": approval_id,
-        "message": f"Job '{offer.title}' queued (id={approval_id}). Waiting for boss approval.",
-        **check,
-    }
+    combined = f"{offer.title} {offer.details}".strip()
+    return _pursue_goal(combined)
 
 @app.post("/jobs/telegram")
 async def handle_telegram_command(cmd: TelegramCommand):
-    res = _release_worldwide_job(cmd.text, chat_id=cmd.chat_id)
-    if res.get("blocked"):
-        msg = f"BLOCKED: {res.get('reason')}"
-    else:
-        lines = [res["message"]]
-        for item in res.get("top_leads", []):
-            lines.append(f"- {item['title']}: {item['url']}")
-        msg = "\n".join(lines)
-    sent = await _send_telegram(cmd.chat_id, msg)
-    return {**res, "telegram_sent": sent}
+    res = _pursue_goal(cmd.text, chat_id=cmd.chat_id)
+    reply = _format_goal_reply(res)
+    sent = await _send_telegram(cmd.chat_id, reply)
+    return {**res, "telegram_sent": sent, "reply_text": reply}
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
@@ -125,28 +130,23 @@ async def telegram_webhook(request: Request):
         parts = text.split()
         if len(parts) >= 2 and parts[1].isdigit():
             updated = me.decide_approval(int(parts[1]), True)
-            await _send_telegram(chat_id, f"Accepted approval #{parts[1]}: {updated.get('title')}")
+            await _send_telegram(chat_id, f"Approved #{parts[1]}: {updated.get('title')}")
             return {"ok": True, "action": "approve", "approval": updated}
 
     if text.startswith("/decline "):
         parts = text.split()
         if len(parts) >= 2 and parts[1].isdigit():
             updated = me.decide_approval(int(parts[1]), False)
-            await _send_telegram(chat_id, f"Declined approval #{parts[1]}: {updated.get('title')}")
+            await _send_telegram(chat_id, f"Declined #{parts[1]}: {updated.get('title')}")
             return {"ok": True, "action": "decline", "approval": updated}
 
     if text == "/status":
         st = me.status_summary()
-        await _send_telegram(chat_id, f"Better Me status: {st}")
+        await _send_telegram(chat_id, f"Status: {json.dumps(st)[:1500]}")
         return {"ok": True, "action": "status", "status": st}
 
-    res = _release_worldwide_job(text, chat_id=chat_id)
-    if res.get("blocked"):
-        reply = f"BLOCKED: {res.get('reason')}"
-    else:
-        reply = res["message"] + "\n" + "\n".join(
-            f"• {x['title']} -> {x['url']}" for x in res.get("top_leads", [])
-        )
+    res = _pursue_goal(text, chat_id=chat_id)
+    reply = _format_goal_reply(res)
     await _send_telegram(chat_id, reply)
     return {"ok": True, "result": res}
 
