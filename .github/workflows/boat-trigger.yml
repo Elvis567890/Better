@@ -1,514 +1,433 @@
-name: Better Me - install full goal & Telegram system
+import argparse
+import os
+from pathlib import Path
 
-on:
-  workflow_dispatch:
+EMPLOYEE_WORKFLOW_CODE = '''import json
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
-permissions:
-  contents: write
+DB_PATH = os.getenv("BETTER_ME_DB_PATH", "boat.db")
 
-jobs:
-  install-better-me:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+ALLOWED_STAGES = [
+    "pending_approval",
+    "approved",
+    "working",
+    "ready_to_bill",
+    "awaiting_payment",
+    "paid",
+    "declined",
+]
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+FORBIDDEN_KEY_WORDS = ("pin", "password", "passwd", "secret", "cvv", "otp", "withdrawal", "withdraw")
+FAKE_ACCOUNT_PATTERNS = (
+    r"\\bfake\\s+(gmail|google|whatsapp|account|email)\\b",
+    r"\\bburner\\s+(gmail|whatsapp|account|email)\\b",
+    r"\\bcreate\\s+(a\\s+)?fake\\b",
+)
 
-      - name: Write goal_engine.py, better_me.py, web_app.py, and app.py
-        run: |
-          mkdir -p boat boat/tools boat/triggers
 
-          cat > boat/goal_engine.py <<'EOF'
-          import re
-          from urllib.parse import quote_plus
-          import httpx
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
-          BLOCKED_TERMS = (
-              "withdraw", "withdrawal", "send money", "transfer funds",
-              "my pin", "enter pin", "bank pin", "momo pin",
-              "password", "passcode", "seed phrase", "private key",
-              "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
-              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
-          )
 
-          def is_policy_safe(text: str) -> tuple[bool, str]:
-              low = f" {(text or '').strip().lower()} "
-              if any(k in low for k in (
-                  "withdraw", "withdrawal", "send money", "transfer funds",
-                  "my pin", "enter pin", "bank pin", "momo pin",
-                  "password", "passcode", "seed phrase", "private key"
-              )):
-                  return False, "Better Me rule: never touches PIN, passwords, or money withdrawals."
-              if any(k in low for k in (
-                  "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
-                  "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
-              )):
-                  return False, "Better Me rule: never creates fake Gmail or WhatsApp accounts; uses only your one real account."
-              return True, "Allowed under safety rules."
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
-          def parse_goal_brief(text: str, default_currency: str = "USD") -> dict:
-              raw = (text or "").strip()
-              low = raw.lower()
 
-              amount = 0.0
-              currency = default_currency.upper()
-              m = re.search(
-                  r"(?:\$|usd|eur|gbp|rwf|ugx|kes)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(usd|eur|gbp|rwf|ugx|kes|\$)?",
-                  raw,
-                  re.I,
-              )
-              if m:
-                  try:
-                      amount = float(m.group(1).replace(",", ""))
-                  except ValueError:
-                      amount = 0.0
-                  sym = (m.group(2) or "").strip()
-                  if sym == "$":
-                      currency = "USD"
-                  elif sym:
-                      currency = sym.upper()
+def init_employee_tables() -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS employee_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_text TEXT NOT NULL,
+                target_amount TEXT DEFAULT '',
+                payout_label TEXT DEFAULT '',
+                stage TEXT NOT NULL DEFAULT 'pending_approval',
+                plan_json TEXT NOT NULL,
+                deliverables_json TEXT NOT NULL,
+                payment_note TEXT NOT NULL,
+                handoff_notes_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS employee_job_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES employee_jobs(id)
+            )
+            """
+        )
+        conn.commit()
 
-              timeframe = "open-ended"
-              for tf in ("today", "tonight", "this week", "within a week", "this month", "in 48 hours", "in 24 hours"):
-                  if tf in low:
-                      timeframe = tf
-                      break
 
-              mode = "goal_execution"
-              if any(w in low for w in ("business", "startup", "store", "agency", "brand", "service", "product", "sell", "launch")):
-                  mode = "build_business"
-              elif amount > 0 or any(w in low for w in ("make", "earn", "money", "income", "revenue", "cash", "pay")):
-                  mode = "earn_target"
+def validate_guardrails(text: str, extra_fields: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Returns an error message if safety rules are violated, else None."""
+    lowered = (text or "").lower()
+    for pat in FAKE_ACCOUNT_PATTERNS:
+        if re.search(pat, lowered):
+            return "Blocked by guardrail: creating fake or burner accounts (Gmail/WhatsApp/other) is not allowed."
 
-              stop = {
-                  "make", "earn", "get", "do", "the", "a", "an", "this", "that", "for", "to",
-                  "and", "or", "with", "from", "my", "me", "it", "is", "are", "be", "can",
-                  "you", "should", "want", "need", "week", "month", "day", "today", "money",
-                  "usd", "eur", "gbp", "rwf", "ugx", "kes", "business", "online", "build"
-              }
-              tokens = [w for w in re.findall(r"[a-z0-9]+", low) if len(w) > 2 and w not in stop and not w.isdigit()]
-              focus_query = " ".join(tokens[:6]).strip() or raw
+    if extra_fields:
+        for k, v in extra_fields.items():
+            k_low = str(k).lower()
+            if any(word in k_low for word in FORBIDDEN_KEY_WORDS):
+                return f"Blocked by guardrail: '{k}' is not permitted."
+            if isinstance(v, str) and re.search(r"\\b(pin|password|otp)\\b\\s*[:=]?\\s*\\S+", v.lower()):
+                return "Blocked by guardrail: PINs, passwords, or OTPs must never be stored or processed."
+    return None
 
-              return {
-                  "goal": raw,
-                  "mode": mode,
-                  "target_amount": amount,
-                  "currency": currency,
-                  "timeframe": timeframe,
-                  "focus_query": focus_query,
-              }
 
-          def explore_open_web(brief: dict, limit: int = 6) -> list[dict]:
-              q = brief["focus_query"] if brief["mode"] == "build_business" else f"{brief['focus_query']} {brief['timeframe']}".strip()
-              findings: list[dict] = []
-              seen: set[str] = set()
-              headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) BetterMeGoalEngine/2.0"}
+def sanitize_payout_label(payout_label: str) -> str:
+    """Keeps only a safe receiving account reference and strips secret-like tokens."""
+    cleaned = (payout_label or "").strip()
+    if not cleaned:
+        return "Receiving account to be confirmed by employer before sending invoice"
+    cleaned = re.sub(r"(?i)\\b(pin|password|pass|otp|cvv)\\s*[:=]\\s*\\S+", "[REDACTED]", cleaned)
+    return cleaned[:160]
 
-              try:
-                  url = f"https://html.duckduckgo.com/html/?q={quote_plus(q)}"
-                  with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
-                      resp = client.get(url)
-                      if resp.status_code == 200:
-                          for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', resp.text, re.S):
-                              href = re.sub(r"&amp;", "&", m.group(1)).strip()
-                              title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
-                              blob = f"{title} {href}".lower()
-                              if not title or not href or href in seen:
-                                  continue
-                              if any(b in blob for b in BLOCKED_TERMS):
-                                  continue
-                              seen.add(href)
-                              findings.append({
-                                  "title": title[:200],
-                                  "url": href[:500],
-                                  "angle": f"Explored dynamically for: {brief['goal']}",
-                              })
-                              if len(findings) >= limit:
-                                  break
-              except Exception:
-                  pass
 
-              if not findings:
-                  findings.append({
-                      "title": f"Open exploration thread: {brief['goal']}",
-                      "url": f"https://html.duckduckgo.com/html/?q={quote_plus(q)}",
-                      "angle": "Initial research angle generated from your goal; will adapt as experiments run.",
-                  })
+def _extract_target_amount(goal_text: str) -> str:
+    match = re.search(r"(\\$|USD\\s*|RWF\\s*|FRW\\s*)?\\d[\\d,]*(?:\\.\\d{1,2})?\\s*(USD|RWF|FRW|\\$)?", goal_text, re.I)
+    return match.group(0).strip() if match else "As agreed with client"
 
-              return findings[:limit]
 
-          def discover_requirements(brief: dict, findings: list[dict]) -> list[str]:
-              questions: list[str] = []
-              low = brief["goal"].lower()
+def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str, Any]:
+    """Turns any goal into an actionable execution plan, real work drafts, payment note, and human handoffs."""
+    safe_payout = sanitize_payout_label(payout_label)
+    amount = _extract_target_amount(goal_text)
 
-              if brief["mode"] == "build_business":
-                  questions.append(
-                      f"For '{brief['goal']}', what specific offer, customer type, or starting budget do you want me to center on first?"
-                  )
-                  if any(k in low for k in ("shop", "store", "sell", "product", "payment", "pay")):
-                      questions.append(
-                          "Which existing payment or storefront channel on your real account are you ready to connect for receiving payments?"
-                      )
-              elif brief["target_amount"] > 0:
-                  amt_str = f"{brief['target_amount']:g} {brief['currency']}"
-                  questions.append(
-                      f"To pursue {amt_str} ({brief['timeframe']}), which skills, tools, or platforms on your real account am I authorized to use while I test approaches?"
-                  )
-                  questions.append(
-                      "Do you have any preferred starting angle from the research findings I just pulled, or should I test multiple directions and report results?"
-                  )
-              else:
-                  questions.append(
-                      f"What is the concrete success target and what resources or permissions from your real account does '{brief['goal']}' need from you?"
-                  )
+    plan_steps = [
+        "1. Clarify exact outcome & scope: define what 'done' looks like, deadline, and target buyer/user.",
+        "2. Research & benchmark: check real market demand, tools needed, and fast delivery shortcuts.",
+        "3. Build core work asset: draft/assemble the concrete deliverable, script, setup, or offer.",
+        "4. Verify quality & human handoff: employer reviews/logs into real platform, delivers work, and sends payment note.",
+        "5. Track payment & close out: confirm funds landed in the receiving account and log job completion.",
+    ]
 
-              if findings and len(questions) < 3:
-                  questions.append(
-                      f"I found {len(findings)} initial research leads—should I pursue the top angle first or try different approaches in parallel?"
-                  )
+    deliverables = {
+        "client_pitch_draft": (
+            f"Hi — I can help you achieve '{goal_text}'. I work fast with structured milestones and clear deliverables. "
+            f"Estimated target/rate: {amount}. Once the agreed deliverable is ready, I'll share clear payment instructions."
+        ),
+        "work_checklist": [
+            f"Define exact deliverable for goal: {goal_text}",
+            "Gather required inputs/assets from client or workspace",
+            "Complete first working draft/build and test edge cases",
+            "Prepare final handoff summary and payment request",
+        ],
+        "execution_notes": (
+            "Focus on a concrete, high-value outcome rather than generic text—clients pay for working solutions, "
+            "clear execution, and reliable follow-through."
+        ),
+    }
 
-              return questions[:3]
-          EOF
+    payment_note = (
+        f"Payment Request Summary\\n"
+        f"Goal / Work Item: {goal_text}\\n"
+        f"Amount: {amount}\\n"
+        f"Receiving Account: {safe_payout}\\n"
+        f"Note: Send payment only on your real, verified account after reviewing the completed work."
+    )
 
-          cat > boat/better_me.py <<'EOF'
-          import os, sqlite3, time
-          from .goal_engine import is_policy_safe
+    handoff_notes = [
+        "Server/bot prepares plans, checklists, drafts, and job tracking automatically.",
+        "Employer (you) performs real account logins, external outreach/submission, and final payment confirmation.",
+        "No PINs, passwords, withdrawals, or fake accounts are ever used.",
+    ]
 
-          class BetterMe:
-              def __init__(self, db_path=None):
-                  self.db_path = db_path or os.environ.get("BOAT_DB", "boat.db")
-                  self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-                  self.conn.row_factory = sqlite3.Row
-                  self.conn.execute("""
-                      CREATE TABLE IF NOT EXISTS approvals(
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        title TEXT NOT NULL,
-                        details TEXT DEFAULT '',
-                        kind TEXT DEFAULT 'job',
-                        status TEXT DEFAULT 'pending',
-                        created_at REAL NOT NULL,
-                        decided_at REAL
-                      )
-                  """)
-                  self.conn.execute("""
-                      CREATE TABLE IF NOT EXISTS goal_runs(
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        goal_text TEXT NOT NULL,
-                        mode TEXT NOT NULL,
-                        target_amount REAL NOT NULL DEFAULT 0,
-                        currency TEXT NOT NULL DEFAULT 'USD',
-                        timeframe TEXT NOT NULL DEFAULT 'open-ended',
-                        questions_json TEXT NOT NULL DEFAULT '[]',
-                        findings_json TEXT NOT NULL DEFAULT '[]',
-                        status TEXT NOT NULL DEFAULT 'exploring',
-                        created_at REAL NOT NULL
-                      )
-                  """)
-                  self.conn.commit()
+    return {
+        "target_amount": amount,
+        "payout_label": safe_payout,
+        "plan_steps": plan_steps,
+        "deliverables": deliverables,
+        "payment_note": payment_note,
+        "handoff_notes": handoff_notes,
+    }
 
-              def evaluate_request(self, text: str):
-                  allowed, reason = is_policy_safe(text)
-                  if not allowed:
-                      return {
-                          "allowed": False,
-                          "requires_approval": False,
-                          "reason": reason,
-                      }
-                  return {
-                      "allowed": True,
-                      "requires_approval": True,
-                      "reason": "Allowed under safety rules; requires your approval before taking action.",
-                  }
 
-              def record_goal_run(
-                  self,
-                  goal_text: str,
-                  mode: str,
-                  target_amount: float,
-                  currency: str,
-                  timeframe: str,
-                  questions_json: str,
-                  findings_json: str,
-              ) -> int:
-                  now = time.time()
-                  cur = self.conn.execute(
-                      """
-                      INSERT INTO goal_runs(
-                        goal_text, mode, target_amount, currency, timeframe,
-                        questions_json, findings_json, status, created_at
-                      ) VALUES(?,?,?,?,?,?,?,'exploring',?)
-                      """,
-                      (goal_text[:500], mode, float(target_amount), currency[:8], timeframe[:64], questions_json, findings_json, now),
-                  )
-                  self.conn.commit()
-                  return int(cur.lastrowid)
+def create_job(goal_text: str, payout_label: str = "", auto_approve: bool = False) -> Dict[str, Any]:
+    init_employee_tables()
+    err = validate_guardrails(goal_text, {"payout_label": payout_label})
+    if err:
+        return {"ok": False, "error": err}
 
-              def latest_goal_run(self):
-                  row = self.conn.execute("SELECT * FROM goal_runs ORDER BY id DESC LIMIT 1").fetchone()
-                  return dict(row) if row else None
+    pkg = build_execution_package(goal_text, payout_label=payout_label)
+    now = _now_iso()
+    initial_stage = "approved" if auto_approve else "pending_approval"
 
-              def queue_approval(self, title: str, details: str = "", kind: str = "goal_action") -> int:
-                  now = time.time()
-                  cur = self.conn.execute(
-                      "INSERT INTO approvals(title, details, kind, status, created_at) VALUES(?,?,?,'pending',?)",
-                      (title[:300], details[:2000], kind, now),
-                  )
-                  self.conn.commit()
-                  return int(cur.lastrowid)
+    with _connect() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO employee_jobs (
+                goal_text, target_amount, payout_label, stage,
+                plan_json, deliverables_json, payment_note, handoff_notes_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                goal_text.strip(),
+                pkg["target_amount"],
+                pkg["payout_label"],
+                initial_stage,
+                json.dumps(pkg["plan_steps"]),
+                json.dumps(pkg["deliverables"]),
+                pkg["payment_note"],
+                json.dumps(pkg["handoff_notes"]),
+                now,
+                now,
+            ),
+        )
+        job_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "created", f"Created job in stage '{initial_stage}'", now),
+        )
+        if auto_approve:
+            conn.execute(
+                "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+                (job_id, "approved", "Auto-approved on creation", now),
+            )
+        conn.commit()
 
-              def list_approvals(self, status: str = None):
-                  if status:
-                      rows = self.conn.execute(
-                          "SELECT * FROM approvals WHERE status=? ORDER BY id DESC", (status,)
-                      ).fetchall()
-                  else:
-                      rows = self.conn.execute("SELECT * FROM approvals ORDER BY id DESC").fetchall()
-                  return [dict(r) for r in rows]
+    return get_job(job_id)
 
-              def decide_approval(self, approval_id: int, accept: bool):
-                  status = "accepted" if accept else "declined"
-                  self.conn.execute(
-                      "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
-                      (status, time.time(), int(approval_id)),
-                  )
-                  self.conn.commit()
-                  row = self.conn.execute("SELECT * FROM approvals WHERE id=?", (int(approval_id),)).fetchone()
-                  return dict(row) if row else {"id": approval_id, "status": status}
 
-              def status_summary(self):
-                  pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
-                  accepted = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='accepted'").fetchone()[0]
-                  latest = self.latest_goal_run()
-                  return {
-                      "employee": "Better Me",
-                      "role": "24-hour goal-driven digital employee",
-                      "mode": "dynamic_goal_and_experimentation",
-                      "real_account_only": True,
-                      "no_fake_gmail_whatsapp": True,
-                      "no_pin_password_withdrawal": True,
-                      "asks_before_accepting_job": True,
-                      "latest_goal": latest,
-                      "pending_jobs": pending,
-                      "accepted_jobs": accepted,
-                  }
-          EOF
+def transition_job(job_id: int, new_stage: str, note: str = "") -> Dict[str, Any]:
+    init_employee_tables()
+    if new_stage not in ALLOWED_STAGES:
+        return {"ok": False, "error": f"Invalid stage '{new_stage}'. Allowed: {ALLOWED_STAGES}"}
 
-          cat > boat/web_app.py <<'EOF'
-          import json
-          import os
-          import httpx
-          from fastapi import FastAPI, Request
-          from pydantic import BaseModel
-          from .better_me import BetterMe
-          from .goal_engine import discover_requirements, explore_open_web, parse_goal_brief
+    err = validate_guardrails(note)
+    if err:
+        return {"ok": False, "error": err}
 
-          app = FastAPI(title="Better Me Employee API")
-          me = BetterMe()
+    now = _now_iso()
+    with _connect() as conn:
+        row = conn.execute("SELECT id, stage FROM employee_jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
 
-          class JobOffer(BaseModel):
-              title: str
-              details: str = ""
-              kind: str = "goal"
+        conn.execute(
+            "UPDATE employee_jobs SET stage = ?, updated_at = ? WHERE id = ?",
+            (new_stage, now, job_id),
+        )
+        detail = f"Stage changed: {row['stage']} -> {new_stage}" + (f" | {note}" if note else "")
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "stage_change", detail, now),
+        )
+        conn.commit()
 
-          class Decision(BaseModel):
-              accept: bool
+    return get_job(job_id)
 
-          class TelegramCommand(BaseModel):
-              text: str
-              chat_id: str | int | None = None
 
-          async def _send_telegram(chat_id: str | int | None, text: str):
-              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-              target_chat = str(chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
-              if not token or not target_chat:
-                  return False
-              try:
-                  async with httpx.AsyncClient(timeout=10.0) as client:
-                      r = await client.post(
-                          f"https://api.telegram.org/bot{token}/sendMessage",
-                          json={"chat_id": target_chat, "text": text[:3900]},
-                      )
-                      return r.status_code == 200
-              except Exception:
-                  return False
+def set_job_payout(job_id: int, payout_label: str) -> Dict[str, Any]:
+    init_employee_tables()
+    err = validate_guardrails(payout_label, {"payout_label": payout_label})
+    if err:
+        return {"ok": False, "error": err}
 
-          def _pursue_goal(goal_text: str, chat_id: str | int | None = None):
-              check = me.evaluate_request(goal_text)
-              if not check["allowed"]:
-                  return {"ok": False, "blocked": True, **check}
+    safe_payout = sanitize_payout_label(payout_label)
+    now = _now_iso()
 
-              brief = parse_goal_brief(
-                  goal_text,
-                  default_currency=os.environ.get("BETTER_ME_CURRENCY", "USD"),
-              )
-              findings = explore_open_web(brief, limit=5)
-              questions = discover_requirements(brief, findings)
+    with _connect() as conn:
+        row = conn.execute("SELECT goal_text, target_amount FROM employee_jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
 
-              run_id = me.record_goal_run(
-                  goal_text=brief["goal"],
-                  mode=brief["mode"],
-                  target_amount=brief["target_amount"],
-                  currency=brief["currency"],
-                  timeframe=brief["timeframe"],
-                  questions_json=json.dumps(questions),
-                  findings_json=json.dumps(findings),
-              )
+        updated_payment_note = (
+            f"Payment Request Summary\\n"
+            f"Goal / Work Item: {row['goal_text']}\\n"
+            f"Amount: {row['target_amount']}\\n"
+            f"Receiving Account: {safe_payout}\\n"
+            f"Note: Send payment only on your real, verified account after reviewing the completed work."
+        )
+        conn.execute(
+            "UPDATE employee_jobs SET payout_label = ?, payment_note = ?, updated_at = ? WHERE id = ?",
+            (safe_payout, updated_payment_note, now, job_id),
+        )
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "payout_updated", f"Receiving label set to: {safe_payout}", now),
+        )
+        conn.commit()
 
-              approval_id = me.queue_approval(
-                  title=f"Goal #{run_id}: {brief['goal']}",
-                  details=f"timeframe={brief['timeframe']} | target={brief['target_amount']:g} {brief['currency']} | chat_id={chat_id or ''}",
-                  kind="goal_execution",
-              )
+    return get_job(job_id)
 
-              return {
-                  "ok": True,
-                  "blocked": False,
-                  "run_id": run_id,
-                  "approval_id": approval_id,
-                  "brief": brief,
-                  "research_findings": findings,
-                  "what_i_need_from_you": questions,
-              }
 
-          def _format_goal_reply(res: dict) -> str:
-              if res.get("blocked"):
-                  return f"Blocked by safety rule: {res.get('reason')}"
-              brief = res["brief"]
-              lines = [
-                  f"Goal #{res['run_id']} started ({brief['timeframe']}): {brief['goal']}",
-              ]
-              if brief["target_amount"] > 0:
-                  lines.append(f"Target: {brief['target_amount']:g} {brief['currency']}")
-              lines.append(f"Approval needed to execute: #{res['approval_id']}")
-              lines.append("Initial open research:")
-              for item in res.get("research_findings", [])[:3]:
-                  lines.append(f"- {item['title']} ({item['url']})")
-              lines.append("What I need from you to move forward:")
-              for q in res.get("what_i_need_from_you", []):
-                  lines.append(f"? {q}")
-              return "\n".join(lines)
+def get_job(job_id: int) -> Dict[str, Any]:
+    init_employee_tables()
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM employee_jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+        logs = conn.execute(
+            "SELECT event_type, detail, created_at FROM employee_job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 10",
+            (job_id,),
+        ).fetchall()
 
-          @app.get("/")
-          @app.head("/")
-          def root():
-              return {"ok": True, "service": "better-me", **me.status_summary()}
+    return {
+        "ok": True,
+        "job": {
+            "id": row["id"],
+            "goal_text": row["goal_text"],
+            "target_amount": row["target_amount"],
+            "payout_label": row["payout_label"],
+            "stage": row["stage"],
+            "plan_steps": json.loads(row["plan_json"]),
+            "deliverables": json.loads(row["deliverables_json"]),
+            "payment_note": row["payment_note"],
+            "handoff_notes": json.loads(row["handoff_notes_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "recent_logs": [dict(r) for r in logs],
+        },
+    }
 
-          @app.get("/health")
-          def health():
-              return {"ok": True, "service": "better-me"}
 
-          @app.get("/status")
-          def status():
-              return me.status_summary()
+def list_jobs(limit: int = 10) -> List[Dict[str, Any]]:
+    init_employee_tables()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, goal_text, target_amount, stage, payout_label, updated_at FROM employee_jobs ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
-          @app.post("/jobs/offer")
-          def offer_job(offer: JobOffer):
-              combined = f"{offer.title} {offer.details}".strip()
-              return _pursue_goal(combined)
 
-          @app.post("/jobs/telegram")
-          async def handle_telegram_command(cmd: TelegramCommand):
-              res = _pursue_goal(cmd.text, chat_id=cmd.chat_id)
-              reply = _format_goal_reply(res)
-              sent = await _send_telegram(cmd.chat_id, reply)
-              return {**res, "telegram_sent": sent, "reply_text": reply}
+def format_job_telegram_message(job_payload: Dict[str, Any]) -> str:
+    if not job_payload.get("ok"):
+        return f"⚠️ {job_payload.get('error', 'Action failed.')}"
 
-          @app.post("/telegram/webhook")
-          async def telegram_webhook(request: Request):
-              payload = await request.json()
-              msg = payload.get("message") or payload.get("edited_message") or {}
-              text = (msg.get("text") or "").strip()
-              chat_id = (msg.get("chat") or {}).get("id")
-              if not text:
-                  return {"ok": True, "ignored": True}
+    job = job_payload["job"]
+    steps_txt = "\\n".join(job["plan_steps"])
+    checklist_txt = "\\n".join(f"• {item}" for item in job["deliverables"]["work_checklist"])
+    handoff_txt = "\\n".join(f"• {h}" for h in job["handoff_notes"])
 
-              if text.startswith("/approve "):
-                  parts = text.split()
-                  if len(parts) >= 2 and parts[1].isdigit():
-                      updated = me.decide_approval(int(parts[1]), True)
-                      await _send_telegram(chat_id, f"Approved #{parts[1]}: {updated.get('title')}")
-                      return {"ok": True, "action": "approve", "approval": updated}
+    return (
+        f"👔 Better Me Employee — Job #{job['id']} [{job['stage']}]\\n"
+        f"Goal: {job['goal_text']}\\n"
+        f"Target: {job['target_amount']} | Payout Ref: {job['payout_label']}\\n\\n"
+        f"📋 Execution Plan:\\n{steps_txt}\\n\\n"
+        f"✅ Work Checklist:\\n{checklist_txt}\\n\\n"
+        f"💬 Pitch Draft:\\n{job['deliverables']['client_pitch_draft']}\\n\\n"
+        f"💳 Payment Request Draft:\\n{job['payment_note']}\\n\\n"
+        f"🤝 Role & Guardrails:\\n{handoff_txt}\\n\\n"
+        f"Commands: /job_approve {job['id']} | /job_work {job['id']} | /job_bill {job['id']} | /job_paid {job['id']}"
+    )
+'''
 
-              if text.startswith("/decline "):
-                  parts = text.split()
-                  if len(parts) >= 2 and parts[1].isdigit():
-                      updated = me.decide_approval(int(parts[1]), False)
-                      await _send_telegram(chat_id, f"Declined #{parts[1]}: {updated.get('title')}")
-                      return {"ok": True, "action": "decline", "approval": updated}
+EMPLOYEE_TELEGRAM_HANDLERS_CODE = '''from typing import Optional
 
-              if text == "/status":
-                  st = me.status_summary()
-                  await _send_telegram(chat_id, f"Status: {json.dumps(st)[:1500]}")
-                  return {"ok": True, "action": "status", "status": st}
+from employee_workflow import (
+    create_job,
+    format_job_telegram_message,
+    get_job,
+    list_jobs,
+    set_job_payout,
+    transition_job,
+)
 
-              res = _pursue_goal(text, chat_id=chat_id)
-              reply = _format_goal_reply(res)
-              await _send_telegram(chat_id, reply)
-              return {"ok": True, "result": res}
 
-          @app.get("/approvals")
-          def approvals(status: str | None = None):
-              return {"approvals": me.list_approvals(status)}
+def _parse_job_id(raw: str) -> Optional[int]:
+    token = raw.strip().lstrip("#")
+    if not token.isdigit():
+        return None
+    return int(token)
 
-          @app.post("/approvals/{approval_id}/decide")
-          def decide(approval_id: int, body: Decision):
-              updated = me.decide_approval(approval_id, body.accept)
-              return {"ok": True, "approval": updated}
-          EOF
 
-          cat > app.py <<'EOF'
-          from boat.web_app import app
-          EOF
+def handle_employee_telegram_command(text: str) -> Optional[str]:
+    msg = (text or "").strip()
+    if not msg:
+        return None
 
-      - name: Verify installation and routes
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          python - <<'EOF'
-          import pathlib, py_compile, sys, tempfile
-          sys.path.insert(0, ".")
+    if msg.startswith("/work "):
+        goal = msg[6:].strip()
+        if not goal:
+            return "Usage: /work <your goal or paid job>"
+        return format_job_telegram_message(create_job(goal))
 
-          for p in sorted(pathlib.Path("boat").rglob("*.py")):
-              py_compile.compile(str(p), doraise=True)
+    for prefix, stage, label in (
+        ("/job_approve ", "approved", "Approved by employer"),
+        ("/job_work ", "working", "Started execution"),
+        ("/job_bill ", "awaiting_payment", "Ready to send payment note"),
+        ("/job_paid ", "paid", "Employer confirmed payment received"),
+    ):
+        if msg.startswith(prefix):
+            job_id = _parse_job_id(msg[len(prefix):])
+            if job_id is None:
+                return f"Usage: {prefix.strip()} <job_id>"
+            return format_job_telegram_message(transition_job(job_id, stage, label))
 
-          from fastapi.testclient import TestClient
-          from boat.better_me import BetterMe
-          from boat.goal_engine import discover_requirements, parse_goal_brief
+    if msg.startswith("/job_payout "):
+        parts = msg.split(maxsplit=2)
+        if len(parts) < 3:
+            return "Usage: /job_payout <job_id> <safe receiving account label>"
+        job_id = _parse_job_id(parts[1])
+        if job_id is None:
+            return "Usage: /job_payout <job_id> <safe receiving account label>"
+        return format_job_telegram_message(set_job_payout(job_id, parts[2]))
 
-          b = parse_goal_brief("make $500 this week")
-          assert b["target_amount"] == 500.0
-          assert len(discover_requirements(b, [])) >= 1
+    if msg.startswith("/job "):
+        job_id = _parse_job_id(msg[5:])
+        if job_id is None:
+            return "Usage: /job <job_id>"
+        return format_job_telegram_message(get_job(job_id))
 
-          with tempfile.TemporaryDirectory() as tmp:
-              bm = BetterMe(db_path=f"{tmp}/test.db")
-              assert bm.evaluate_request("withdraw money with my pin")["allowed"] is False
-              assert bm.evaluate_request("create fake gmail account")["allowed"] is False
+    if msg == "/jobs":
+        jobs = list_jobs(limit=8)
+        if not jobs:
+            return "No employee jobs yet. Send /work <your goal> to start one."
+        lines = [f"#{j['id']} [{j['stage']}] {j['goal_text']} ({j['target_amount']})" for j in jobs]
+        return "📂 Recent Employee Jobs:\\n" + "\\n".join(lines)
 
-          from app import app
-          client = TestClient(app)
-          assert client.get("/").status_code == 200
-          assert client.head("/").status_code == 200
-          assert client.get("/health").status_code == 200
-          print("ALL COMPONENTS INSTALLED AND VERIFIED")
-          EOF
+    return None
+'''
 
-      - name: Commit and push
-        run: |
-          git config user.name  "boat-bot"
-          git config user.email "boat@users.noreply.github.com"
-          git add -A
-          if ! git diff --cached --quiet; then
-            git commit -m "feat(better-me): install full goal engine, guardrails, and Telegram routes"
-          fi
-          git fetch origin main
-          if ! git rebase origin/main; then
-            git checkout --theirs -- boat/ app.py || true
-            git add -A
-            git rebase --continue
-          fi
-          git push origin HEAD:main
+
+def write_files(target_dir: Path, force: bool = False) -> None:
+    files_to_write = {
+        target_dir / "employee_workflow.py": EMPLOYEE_WORKFLOW_CODE,
+        target_dir / "employee_telegram_handlers.py": EMPLOYEE_TELEGRAM_HANDLERS_CODE,
+    }
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for path, content in files_to_write.items():
+        if path.exists() and not force:
+            print(f"[SKIP] {path} already exists (use --force to overwrite)")
+            continue
+        path.write_text(content, encoding="utf-8")
+        print(f"[WROTE] {path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Write Better Me employee workflow files.")
+    parser.add_argument(
+        "--dir",
+        default=".",
+        help="Target directory where files should be written (default: current directory)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files if they already exist",
+    )
+    args = parser.parse_args()
+    write_files(Path(args.dir).resolve(), force=args.force)
+
+
+if __name__ == "__main__":
+    main()
