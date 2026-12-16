@@ -1,4 +1,4 @@
-name: Fix boat/brain.py & ship Better Me
+name: Better Me - full fix & ship
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 jobs:
-  fix-and-ship:
+  full-fix-and-ship:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,17 +17,113 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Ensure required packages in requirements.txt
+      - name: Write complete requirements.txt and Better Me files
         run: |
-          mkdir -p boat/tools boat/triggers
-          touch requirements.txt
-          for pkg in "httpx>=0.27" "playwright>=1.44" "fastapi>=0.111" "uvicorn>=0.30" "python-multipart>=0.0.9" "gunicorn>=22.0"; do
-            base="${pkg%%[><=]*}"
-            grep -qiE "^${base}([><=!~ ]|$)" requirements.txt || echo "$pkg" >> requirements.txt
-          done
+          mkdir -p boat boat/tools boat/triggers
 
-      - name: Repair boat/brain.py with Better Me integration
-        run: |
+          cat > requirements.txt <<'EOF'
+          httpx>=0.27
+          playwright>=1.44
+          fastapi>=0.111
+          uvicorn>=0.30
+          python-multipart>=0.0.9
+          gunicorn>=22.0
+          EOF
+
+          cat > boat/better_me.py <<'EOF'
+          import os, sqlite3, time
+
+          BLOCKED_MONEY_PIN_PASS = (
+              "withdraw", "withdrawal", "send money", "transfer funds",
+              "my pin", "enter pin", "bank pin", "momo pin",
+              "password", "passcode", "seed phrase", "private key"
+          )
+          BLOCKED_FAKE_ACCOUNTS = (
+              "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
+              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
+          )
+
+          class BetterMe:
+              def __init__(self, db_path=None):
+                  self.db_path = db_path or os.environ.get("BOAT_DB", "boat.db")
+                  self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                  self.conn.row_factory = sqlite3.Row
+                  self.conn.execute("""
+                      CREATE TABLE IF NOT EXISTS approvals(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        details TEXT DEFAULT '',
+                        kind TEXT DEFAULT 'job',
+                        status TEXT DEFAULT 'pending',
+                        created_at REAL NOT NULL,
+                        decided_at REAL
+                      )
+                  """)
+                  self.conn.commit()
+
+              def evaluate_request(self, text: str):
+                  low = f" {(text or '').strip().lower()} "
+                  if any(k in low for k in BLOCKED_MONEY_PIN_PASS):
+                      return {
+                          "allowed": False,
+                          "requires_approval": False,
+                          "reason": "Better Me rule: never touches PIN, passwords, or money withdrawals."
+                      }
+                  if any(k in low for k in BLOCKED_FAKE_ACCOUNTS):
+                      return {
+                          "allowed": False,
+                          "requires_approval": False,
+                          "reason": "Better Me rule: never creates fake Gmail or WhatsApp accounts; uses only your one real account."
+                      }
+                  return {
+                      "allowed": True,
+                      "requires_approval": True,
+                      "reason": "Allowed under safety rules; requires boss approval before accepting or executing."
+                  }
+
+              def queue_approval(self, title: str, details: str = "", kind: str = "job") -> int:
+                  now = time.time()
+                  cur = self.conn.execute(
+                      "INSERT INTO approvals(title, details, kind, status, created_at) VALUES(?,?,?,'pending',?)",
+                      (title[:300], details[:2000], kind, now)
+                  )
+                  self.conn.commit()
+                  return int(cur.lastrowid)
+
+              def list_approvals(self, status: str = None):
+                  if status:
+                      rows = self.conn.execute(
+                          "SELECT * FROM approvals WHERE status=? ORDER BY id DESC", (status,)
+                      ).fetchall()
+                  else:
+                      rows = self.conn.execute("SELECT * FROM approvals ORDER BY id DESC").fetchall()
+                  return [dict(r) for r in rows]
+
+              def decide_approval(self, approval_id: int, accept: bool):
+                  status = "accepted" if accept else "declined"
+                  self.conn.execute(
+                      "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
+                      (status, time.time(), int(approval_id))
+                  )
+                  self.conn.commit()
+                  row = self.conn.execute("SELECT * FROM approvals WHERE id=?", (int(approval_id),)).fetchone()
+                  return dict(row) if row else {"id": approval_id, "status": status}
+
+              def status_summary(self):
+                  pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
+                  accepted = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='accepted'").fetchone()[0]
+                  return {
+                      "employee": "Better Me",
+                      "role": "24-hour digital employee",
+                      "real_account_only": True,
+                      "no_fake_gmail_whatsapp": True,
+                      "no_pin_password_withdrawal": True,
+                      "asks_before_accepting_job": True,
+                      "pending_jobs": pending,
+                      "accepted_jobs": accepted,
+                  }
+          EOF
+
           cat > boat/brain.py <<'EOF'
           import asyncio, json, logging, os, time, uuid
 
@@ -223,7 +319,59 @@ jobs:
                   return str(r)[:n]
           EOF
 
-      - name: Compile all Python files & test app
+          cat > boat/web_app.py <<'EOF'
+          from fastapi import FastAPI
+          from pydantic import BaseModel
+          from .better_me import BetterMe
+
+          app = FastAPI(title="Better Me Employee API")
+          me = BetterMe()
+
+          class JobOffer(BaseModel):
+              title: str
+              details: str = ""
+              kind: str = "job"
+
+          class Decision(BaseModel):
+              accept: bool
+
+          @app.get("/health")
+          def health():
+              return {"ok": True, "service": "better-me"}
+
+          @app.get("/status")
+          def status():
+              return me.status_summary()
+
+          @app.post("/jobs/offer")
+          def offer_job(offer: JobOffer):
+              check = me.evaluate_request(f"{offer.title} {offer.details}")
+              if not check["allowed"]:
+                  return {"accepted": False, "blocked": True, **check}
+              approval_id = me.queue_approval(offer.title, offer.details, offer.kind)
+              return {
+                  "accepted": False,
+                  "waiting_for_boss": True,
+                  "approval_id": approval_id,
+                  "message": f"Job '{offer.title}' queued (id={approval_id}). Waiting for boss approval.",
+                  **check,
+              }
+
+          @app.get("/approvals")
+          def approvals(status: str | None = None):
+              return {"approvals": me.list_approvals(status)}
+
+          @app.post("/approvals/{approval_id}/decide")
+          def decide(approval_id: int, body: Decision):
+              updated = me.decide_approval(approval_id, body.accept)
+              return {"ok": True, "approval": updated}
+          EOF
+
+          cat > app.py <<'EOF'
+          from boat.web_app import app
+          EOF
+
+      - name: Install dependencies & run full verification
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -244,7 +392,7 @@ jobs:
           assert bad.json()["blocked"] is True
           good = client.post("/jobs/offer", json={"title": "Check project files", "details": "Read-only audit"})
           assert good.json()["waiting_for_boss"] is True
-          print("ALL CHECKS PASSED")
+          print("FULL VERIFICATION PASSED")
           EOF
 
       - name: Commit and push
@@ -252,5 +400,5 @@ jobs:
           git config user.name  "boat-bot"
           git config user.email "boat@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "fix(boat): repair brain.py syntax and wire Better Me"
+          git diff --cached --quiet || git commit -m "feat(better-me): full fix and ship"
           git push
