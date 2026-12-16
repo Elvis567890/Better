@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       target_dir:
-        description: "Directory to write employee workflow files"
+        description: Directory to write employee workflow files
         required: false
         default: "."
       force:
-        description: "Overwrite existing files if true"
+        description: Overwrite existing files if true
         required: false
         default: "false"
   push:
@@ -43,65 +43,6 @@ jobs:
           if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
             FORCE_FLAG="--force"
           fi
-
-          if [ ! -f "write_missing_files.py" ]; then
-            python - <<'PY'
-from pathlib import Path
-
-code = '''from __future__ import annotations
-
-import argparse
-from pathlib import Path
-
-SCAFFOLD_CODE = """from pathlib import Path
-
-
-def build_employee_files(target_dir: Path, force: bool = False) -> None:
-    target_dir.mkdir(parents=True, exist_ok=True)
-    files = {
-        "employee_workflow.py": "def run_workflow() -> dict[str, str]:\\n    return {\\"status\\": \\"ready\\"}\\n",
-        "employee_telegram_handlers.py": "def handle_update(update: dict) -> dict:\\n    return {\\"ok\\": True, \\"update\\": update}\\n",
-    }
-    for name, content in files.items():
-        path = target_dir / name
-        if force or not path.exists():
-            path.write_text(content, encoding="utf-8")
-"""
-
-EMPLOYEE_WORKFLOW_CODE = """def run_workflow() -> dict[str, str]:
-    return {"status": "ready"}
-"""
-
-EMPLOYEE_TELEGRAM_HANDLERS_CODE = """def handle_update(update: dict) -> dict:
-    return {"ok": True, "update": update}
-"""
-
-
-def write_if_missing(path: Path, content: str, force: bool) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if force or not path.exists():
-        path.write_text(content, encoding="utf-8")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Write missing employee workflow files.")
-    parser.add_argument("--dir", default=".", help="Target directory for workflow files")
-    parser.add_argument("--force", action="store_true", help="Overwrite existing files")
-    args = parser.parse_args()
-
-    target_dir = Path(args.dir)
-    write_if_missing(Path("scaffold_better_me_employee.py"), SCAFFOLD_CODE, args.force)
-    write_if_missing(target_dir / "employee_workflow.py", EMPLOYEE_WORKFLOW_CODE, args.force)
-    write_if_missing(target_dir / "employee_telegram_handlers.py", EMPLOYEE_TELEGRAM_HANDLERS_CODE, args.force)
-
-
-if __name__ == "__main__":
-    main()
-'''
-Path("write_missing_files.py").write_text(code, encoding="utf-8")
-PY
-          fi
-
           python write_missing_files.py --dir "$DIR_VAL" $FORCE_FLAG
 
       - name: Verify Python syntax
