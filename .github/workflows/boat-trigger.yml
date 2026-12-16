@@ -533,29 +533,38 @@ jobs:
 '''
 
 
-def write_file_if_missing(file_path: Path, content: str) -> None:
-    if file_path.exists():
+def write_file_if_missing(file_path: Path, content: str, force: bool = False) -> None:
+    if file_path.exists() and not force:
         print(f"[SKIP - ALREADY EXISTS] {file_path}")
         return
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_text(content, encoding="utf-8")
-    print(f"[WROTE - WAS MISSING] {file_path}")
+    action = "OVERWROTE" if file_path.exists() else "WROTE - WAS MISSING"
+    print(f"[{action}] {file_path}")
 
 
-def create_all_missing_files(target_dir: Path, repo_root: Path) -> None:
+def create_all_missing_files(
+    target_dir: Path, repo_root: Path, force: bool = False
+) -> None:
+    self_path = Path(__file__).resolve() if "__file__" in globals() else None
+    self_content = (
+        self_path.read_text(encoding="utf-8")
+        if self_path and self_path.exists()
+        else ""
+    )
+
     files_map: Dict[Path, str] = {
-        repo_root / "write_missing_files.py": __file__
-        if "__file__" in globals() and Path(__file__).exists()
-        else "",
+        repo_root / "write_missing_files.py": self_content,
         repo_root / "scaffold_better_me_employee.py": SCAFFOLD_SCRIPT_SOURCE,
         repo_root / ".github" / "workflows" / "boat-trigger.yml": BOAT_TRIGGER_WORKFLOW_SOURCE,
         target_dir / "employee_workflow.py": EMPLOYEE_WORKFLOW_SOURCE,
         target_dir / "employee_telegram_handlers.py": EMPLOYEE_TELEGRAM_HANDLERS_SOURCE,
     }
-    files_map = {k: v for k, v in files_map.items() if v}
 
     for path, content in files_map.items():
-        write_file_if_missing(path, content)
+        if not content:
+            continue
+        write_file_if_missing(path, content, force=force)
 
 
 def main() -> None:
@@ -572,10 +581,16 @@ def main() -> None:
         default=".",
         help="Repository root directory for scaffold_better_me_employee.py and .github/workflows/boat-trigger.yml",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files instead of skipping them",
+    )
     args = parser.parse_args()
     create_all_missing_files(
         target_dir=Path(args.dir).resolve(),
         repo_root=Path(args.root).resolve(),
+        force=args.force,
     )
 
 
