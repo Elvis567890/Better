@@ -1,13 +1,13 @@
-name: BOAT verify - present
+name: BOAT + Better Me - build on existing
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  verify:
+  build-better-me:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,102 +17,149 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 1. Verify environment & workspace
+      - name: 1. Add missing dependencies & Better Me files (leave existing intact)
         run: |
-          echo "=== DATE & PATH ==="
-          date -u
-          pwd
-          echo "=== PYTHON & PIP ==="
-          python --version
-          pip --version
-          pip list
-          echo "=== ROOT & TOP-LEVEL TREE ==="
-          ls -la
-          find . -maxdepth 3 -not -path '*/.*' -o -path './.github*' -o -path './.boat*' | sort
+          mkdir -p boat/tools boat/triggers
 
-      - name: 2. Verify expected files & workflows
-        run: |
-          echo "=== EXPECTED FILES CHECK ==="
-          for f in main.py bot.py requirements.txt .env .env.example README.md boat.db \
-                   boat/__init__.py boat/memory.py boat/planner.py boat/brain.py boat/run_once.py \
-                   boat/tools/__init__.py boat/tools/shell_tool.py boat/tools/browser_tool.py \
-                   boat/tools/phone_tool.py boat/tools/gmail_tool.py boat/tools/momo_tool.py \
-                   boat/tools/github_tool.py boat/tools/social_tool.py boat/tools/telegram_tool.py \
-                   boat/triggers/__init__.py boat/triggers/telegram_trigger.py boat/triggers/whatsapp_trigger.py; do
-            if [ -e "$f" ]; then
-              size=$(wc -c < "$f" 2>/dev/null || echo "dir")
-              echo "PRESENT  | $f | bytes: $size"
-            else
-              echo "MISSING  | $f"
-            fi
-          done
-
-          echo "=== WORKFLOWS CHECK ==="
-          ls -la .github/workflows 2>/dev/null || echo "No .github/workflows directory"
-          ls -la github 2>/dev/null || true
-
-      - name: 3. Verify requirements.txt & boat.db
-        run: |
-          echo "=== REQUIREMENTS.TXT ==="
           if [ -f requirements.txt ]; then
-            cat requirements.txt
-            python -m pip install --dry-run -r requirements.txt || true
+            grep -qiE "^gunicorn([><=!~ ]|$)" requirements.txt || echo "gunicorn>=22.0" >> requirements.txt
           else
-            echo "No requirements.txt found"
-          fi
-
-          echo "=== BOAT.DB CHECK ==="
-          if [ -f boat.db ]; then
-            python - <<'EOF'
-          import sqlite3
-          conn = sqlite3.connect("boat.db")
-          cur = conn.cursor()
-          tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-          print("SQLite tables in boat.db:", tables)
-          for t in tables:
-              cnt = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-              print(f"  - {t}: {cnt} rows")
-          conn.close()
+            cat > requirements.txt <<'EOF'
+          httpx>=0.27
+          playwright>=1.44
+          fastapi>=0.111
+          uvicorn>=0.30
+          python-multipart>=0.0.9
+          gunicorn>=22.0
           EOF
-          else
-            echo "No boat.db found"
           fi
 
-      - name: 4. Verify Python syntax & imports (skipping Telegram)
+          if [ ! -f boat/better_me.py ]; then
+            cat > boat/better_me.py <<'EOF'
+          import os, sqlite3, time
+
+          FORBIDDEN_MONEY_WORDS = (
+              "withdraw", "withdrawal", "send money", "transfer funds",
+              "pin ", "my pin", "password", "passcode", "seed phrase", "private key"
+          )
+          FAKE_ACCOUNT_WORDS = (
+              "fake gmail", "new gmail", "burner gmail", "alt gmail",
+              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number for whatsapp"
+          )
+
+          class BetterMeGuard:
+              def __init__(self, db_path=None):
+                  self.db_path = db_path or os.environ.get("BOAT_DB", "boat.db")
+                  self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                  self.conn.execute("""
+                      CREATE TABLE IF NOT EXISTS approvals(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_summary TEXT,
+                        action_type TEXT,
+                        status TEXT DEFAULT 'pending',
+                        created REAL,
+                        decided REAL
+                      )
+                  """)
+                  self.conn.commit()
+
+              def check_policy(self, text: str):
+                  low = f" {(text or '').lower()} "
+                  if any(w in low for w in FORBIDDEN_MONEY_WORDS):
+                      return {"allowed": False, "reason": "Blocked by Better Me: never touches PIN, passwords, or money withdrawals."}
+                  if any(w in low for w in FAKE_ACCOUNT_WORDS):
+                      return {"allowed": False, "reason": "Blocked by Better Me: never creates fake Gmail or WhatsApp accounts; uses only your one real account."}
+                  return {"allowed": True, "reason": "Passed Better Me safety check."}
+
+              def request_job_approval(self, job_summary: str, action_type: str = "job") -> int:
+                  now = time.time()
+                  cur = self.conn.execute(
+                      "INSERT INTO approvals(job_summary, action_type, status, created) VALUES(?,?, 'pending', ?)",
+                      (job_summary[:500], action_type, now)
+                  )
+                  self.conn.commit()
+                  return int(cur.lastrowid)
+
+              def approve_job(self, approval_id: int, approved: bool):
+                  status = "approved" if approved else "rejected"
+                  self.conn.execute(
+                      "UPDATE approvals SET status=?, decided=? WHERE id=?",
+                      (status, time.time(), int(approval_id))
+                  )
+                  self.conn.commit()
+                  return status
+
+              def verification_report(self):
+                  pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
+                  return {
+                      "employee": "Better Me",
+                      "mode": "24-hour digital employee (verify-first)",
+                      "single_real_account_only": True,
+                      "no_fake_gmail_whatsapp": True,
+                      "no_pin_password_withdrawal": True,
+                      "ask_before_accepting_job": True,
+                      "pending_approvals": pending,
+                  }
+          EOF
+            echo "ADDED | boat/better_me.py"
+          else
+            echo "KEPT  | boat/better_me.py"
+          fi
+
+          if [ ! -f boat/web_app.py ]; then
+            cat > boat/web_app.py <<'EOF'
+          from fastapi import FastAPI
+          from .better_me import BetterMeGuard
+
+          app = FastAPI(title="Better Me / BOAT")
+          guard = BetterMeGuard()
+
+          @app.get("/")
+          def root():
+              return guard.verification_report()
+
+          @app.get("/health")
+          def health():
+              return {"ok": True, "service": "better-me-boat"}
+          EOF
+            echo "ADDED | boat/web_app.py"
+          else
+            echo "KEPT  | boat/web_app.py"
+          fi
+
+          if [ ! -f app.py ]; then
+            cat > app.py <<'EOF'
+          from boat.web_app import app
+          EOF
+            echo "ADDED | app.py"
+          else
+            echo "KEPT  | app.py"
+          fi
+
+      - name: 2. Verify syntax, Better Me rules, and database
         run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
           python - <<'EOF'
-          import importlib, pathlib, py_compile, sys
-
+          import pathlib, py_compile, sys
           sys.path.insert(0, ".")
-          py_files = sorted(pathlib.Path("boat").rglob("*.py")) if pathlib.Path("boat").exists() else []
-          print(f"Found {len(py_files)} Python files under boat/")
 
-          for p in py_files:
-              try:
-                  py_compile.compile(str(p), doraise=True)
-                  print(f"SYNTAX OK | {p}")
-              except Exception as e:
-                  print(f"SYNTAX ERR | {p} -> {e}")
+          for p in sorted(pathlib.Path("boat").rglob("*.py")):
+              py_compile.compile(str(p), doraise=True)
+              print("SYNTAX OK:", p)
 
-          modules = [
-              "boat.memory",
-              "boat.planner",
-              "boat.tools",
-              "boat.tools.shell_tool",
-              "boat.tools.browser_tool",
-              "boat.tools.phone_tool",
-              "boat.tools.gmail_tool",
-              "boat.tools.momo_tool",
-              "boat.tools.github_tool",
-              "boat.tools.social_tool",
-              "boat.triggers.whatsapp_trigger",
-              "boat.brain",
-              "boat.run_once",
-          ]
-          for mod in modules:
-              try:
-                  importlib.import_module(mod)
-                  print(f"IMPORT OK | {mod}")
-              except Exception as e:
-                  print(f"IMPORT ERR | {mod} -> {e}")
+          from boat.better_me import BetterMeGuard
+          g = BetterMeGuard()
+          assert g.check_policy("withdraw money with my pin")["allowed"] is False
+          assert g.check_policy("create a fake gmail account")["allowed"] is False
+          assert g.check_policy("organize project docs and check status")["allowed"] is True
+          print("BETTER ME GUARD CHECKS OK:", g.verification_report())
           EOF
+
+      - name: 3. Commit additions if any
+        run: |
+          git config user.name  "boat-bot"
+          git config user.email "boat@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "boat: add Better Me guardrails and web entry"
+          git push
