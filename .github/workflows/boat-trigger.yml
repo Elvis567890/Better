@@ -1,13 +1,22 @@
-name: Better Me - full production code
+name: Better Me - worldwide search & Telegram command workflow
 
 on:
   workflow_dispatch:
+    inputs:
+      target_amount:
+        description: "Target income amount when commanded via Telegram"
+        required: false
+        default: "100"
+      currency:
+        description: "Currency code (e.g. USD, EUR, RWF)"
+        required: false
+        default: "USD"
 
 permissions:
   contents: write
 
 jobs:
-  build-and-ship:
+  enable-worldwide-telegram:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,25 +26,107 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Write full Procfile, requirements.txt, and Better Me / BOAT files
+      - name: Write worldwide search module, Better Me rules, and Telegram FastAPI routes
         run: |
           mkdir -p boat boat/tools boat/triggers
 
-          cat > Procfile <<'EOF'
-          web: uvicorn app:app --host 0.0.0.0 --port $PORT
-          EOF
+          cat > boat/world_scout.py <<'EOF'
+          import re
+          from urllib.parse import quote_plus
+          import httpx
 
-          cat > requirements.txt <<'EOF'
-          httpx>=0.27
-          playwright>=1.44
-          fastapi>=0.111
-          uvicorn[standard]>=0.30
-          python-multipart>=0.0.9
-          gunicorn>=22.0
+          BLOCKED_TERMS = (
+              "withdraw", "withdrawal", "send money", "transfer funds",
+              "my pin", "enter pin", "bank pin", "momo pin",
+              "password", "passcode", "seed phrase", "private key",
+              "fake gmail", "new gmail", "burner gmail", "alt gmail",
+              "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
+          )
+
+          def _is_safe_lead(text: str) -> bool:
+              low = f" {(text or '').lower()} "
+              return not any(b in low for b in BLOCKED_TERMS)
+
+          def search_worldwide_opportunities(goal_text: str, target_amount: float = 0.0, currency: str = "USD", limit: int = 8) -> list[dict]:
+              query = f"{goal_text} remote freelance contract paid".strip()
+              leads: list[dict] = []
+              seen: set[str] = set()
+
+              headers = {
+                  "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) BetterMeBot/1.0"
+              }
+
+              # 1. RemoteOK public JSON feed (worldwide remote jobs/gigs)
+              try:
+                  with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
+                      resp = client.get("https://remoteok.com/api")
+                      if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("application/json"):
+                          data = resp.json()
+                          keywords = [w for w in re.findall(r"[a-z0-9]+", goal_text.lower()) if len(w) > 2]
+                          for item in data[1:40] if isinstance(data, list) else []:
+                              title = str(item.get("position") or "").strip()
+                              company = str(item.get("company") or "").strip()
+                              url = str(item.get("url") or "").strip()
+                              tags = " ".join(item.get("tags") or [])
+                              blob = f"{title} {company} {tags}"
+                              if not title or not url or url in seen or not _is_safe_lead(blob):
+                                  continue
+                              if not keywords or any(k in blob.lower() for k in keywords) or any(t in blob.lower() for t in ("python", "ai", "bot", "data", "writing", "design", "support")):
+                                  seen.add(url)
+                                  leads.append({
+                                      "source": "remoteok_worldwide",
+                                      "title": f"{title} ({company})" if company else title,
+                                      "url": url,
+                                      "target_amount": target_amount,
+                                      "currency": currency,
+                                      "notes": f"Worldwide remote lead matching '{goal_text}'"
+                                  })
+                                  if len(leads) >= limit:
+                                      break
+              except Exception:
+                  pass
+
+              # 2. DuckDuckGo HTML fallback for worldwide queries
+              if len(leads) < limit:
+                  try:
+                      url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+                      with httpx.Client(timeout=12.0, headers=headers, follow_redirects=True) as client:
+                          resp = client.get(url)
+                          if resp.status_code == 200:
+                              for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', resp.text, re.S):
+                                  href = re.sub(r"&amp;", "&", m.group(1)).strip()
+                                  title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+                                  if not title or not href or href in seen or not _is_safe_lead(title):
+                                      continue
+                                  seen.add(href)
+                                  leads.append({
+                                      "source": "web_worldwide",
+                                      "title": title[:200],
+                                      "url": href[:500],
+                                      "target_amount": target_amount,
+                                      "currency": currency,
+                                      "notes": f"Worldwide search result for '{goal_text}'"
+                                  })
+                                  if len(leads) >= limit:
+                                      break
+                  except Exception:
+                      pass
+
+              if not leads:
+                  leads.append({
+                      "source": "search_plan",
+                      "title": f"Worldwide opportunity scan: {goal_text or 'online work'}",
+                      "url": f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
+                      "target_amount": target_amount,
+                      "currency": currency,
+                      "notes": "Queued worldwide search target; live external feed had no immediate match."
+                  })
+
+              return leads[:limit]
           EOF
 
           cat > boat/better_me.py <<'EOF'
-          import os, sqlite3, time
+          import os, re, sqlite3, time
 
           BLOCKED_MONEY_PIN_PASS = (
               "withdraw", "withdrawal", "send money", "transfer funds",
@@ -46,6 +137,23 @@ jobs:
               "fake gmail", "new gmail", "burner gmail", "alt gmail", "extra gmail",
               "fake whatsapp", "new whatsapp", "burner whatsapp", "virtual number"
           )
+
+          def parse_money_goal(text: str, default_currency: str = "USD"):
+              raw = text or ""
+              m = re.search(r"(?:\$|usd|eur|gbp|rwf|ugx|kes)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(usd|eur|gbp|rwf|ugx|kes|\$)?", raw, re.I)
+              amount = 0.0
+              currency = default_currency.upper()
+              if m:
+                  try:
+                      amount = float(m.group(1).replace(",", ""))
+                  except ValueError:
+                      amount = 0.0
+                  sym = (m.group(2) or "").strip()
+                  if sym == "$":
+                      currency = "USD"
+                  elif sym:
+                      currency = sym.upper()
+              return amount, currency
 
           class BetterMe:
               def __init__(self, db_path=None):
@@ -61,6 +169,17 @@ jobs:
                         status TEXT DEFAULT 'pending',
                         created_at REAL NOT NULL,
                         decided_at REAL
+                      )
+                  """)
+                  self.conn.execute("""
+                      CREATE TABLE IF NOT EXISTS income_goals(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        command_text TEXT NOT NULL,
+                        target_amount REAL NOT NULL,
+                        currency TEXT NOT NULL,
+                        worldwide INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        created_at REAL NOT NULL
                       )
                   """)
                   self.conn.commit()
@@ -84,6 +203,19 @@ jobs:
                       "requires_approval": True,
                       "reason": "Allowed under safety rules; requires boss approval before accepting or executing."
                   }
+
+              def set_income_goal(self, command_text: str, target_amount: float, currency: str = "USD", worldwide: bool = True) -> int:
+                  now = time.time()
+                  cur = self.conn.execute(
+                      "INSERT INTO income_goals(command_text, target_amount, currency, worldwide, status, created_at) VALUES(?,?,?,?, 'active', ?)",
+                      (command_text[:400], float(target_amount), currency.upper()[:8], 1 if worldwide else 0, now)
+                  )
+                  self.conn.commit()
+                  return int(cur.lastrowid)
+
+              def active_goal(self):
+                  row = self.conn.execute("SELECT * FROM income_goals ORDER BY id DESC LIMIT 1").fetchone()
+                  return dict(row) if row else None
 
               def queue_approval(self, title: str, details: str = "", kind: str = "job") -> int:
                   now = time.time()
@@ -116,217 +248,28 @@ jobs:
               def status_summary(self):
                   pending = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
                   accepted = self.conn.execute("SELECT COUNT(*) FROM approvals WHERE status='accepted'").fetchone()[0]
+                  goal = self.active_goal()
                   return {
                       "employee": "Better Me",
                       "role": "24-hour digital employee",
+                      "worldwide_search_enabled": True,
                       "real_account_only": True,
                       "no_fake_gmail_whatsapp": True,
                       "no_pin_password_withdrawal": True,
                       "asks_before_accepting_job": True,
+                      "active_income_goal": goal,
                       "pending_jobs": pending,
                       "accepted_jobs": accepted,
                   }
           EOF
 
-          cat > boat/brain.py <<'EOF'
-          import asyncio, json, logging, os, time, uuid
-
-          from .better_me import BetterMe
-          from .memory import Memory
-          from .planner import Planner
-          from .tools import call_tool, tool_specs, load_all
-
-          log = logging.getLogger("boat.brain")
-          BATCH = 4
-          MAX_ITER = 12
-          DAILY_GOAL = float(os.environ.get("BOAT_DAILY_GOAL", "10"))
-
-          class Boat:
-              def __init__(self, memory=None, planner=None, guard=None):
-                  load_all()
-                  self.memory = memory or Memory()
-                  self.planner = planner or Planner()
-                  self.guard = guard or BetterMe(db_path=self.memory.path)
-
-              async def handle(self, command, source="github", reply_to=None):
-                  mid = uuid.uuid4().hex[:10]
-                  self.memory.create_mission(mid, command, source)
-
-                  policy = self.guard.evaluate_request(command)
-                  if not policy["allowed"]:
-                      self.memory.add_lesson(mid, "blocked", policy["reason"])
-                      return self._finish(mid, "blocked", {"error": policy["reason"]}, reply_to)
-
-                  approval_id = self.guard.queue_approval(
-                      title=command,
-                      details=f"source={source}, reply_to={reply_to}",
-                      kind="mission",
-                  )
-                  await self._say(
-                      reply_to,
-                      f"Better Me queued mission {mid} (approval #{approval_id}) for command: {command}"
-                  )
-
-                  mission = {
-                      "id": mid,
-                      "approval_id": approval_id,
-                      "command": command,
-                      "steps_done": [],
-                      "pivots": 0,
-                      "money_today": self.memory.money_today(),
-                      "status": "scanning",
-                  }
-
-                  try:
-                      scan = await self.planner.scan(command, self.memory.recent_context())
-                  except Exception as e:
-                      scan = {"error": str(e), "today_opportunities": []}
-                  for op in scan.get("today_opportunities", [])[:10]:
-                      self.memory.add_opportunity(
-                          op.get("title", "")[:200],
-                          op.get("url", ""),
-                          op.get("pays_today", False),
-                          float(op.get("cost", 0) or 0),
-                          float(op.get("eta_hours", 1) or 1),
-                          op.get("notes", "")[:300],
-                      )
-                  mission["scan"] = scan
-
-                  try:
-                      decision = await self.planner.decide(command, scan, tool_specs())
-                  except Exception as e:
-                      return self._finish(mid, "planning_failed", {"error": str(e)}, reply_to)
-                  plan = (decision.get("steps") or [])[:BATCH]
-
-                  results_all = []
-                  for it in range(MAX_ITER):
-                      if not plan:
-                          break
-                      mission["status"] = "acting"
-                      self.memory.update_mission(mid, status="acting")
-
-                      results = await asyncio.gather(*[self._run_step(s) for s in plan], return_exceptions=True)
-                      norm = [r if isinstance(r, dict) else {"error": str(r)} for r in results]
-                      results_all.extend(norm)
-                      for s, r in zip(plan, norm):
-                          mission["steps_done"].append({
-                              "tool": s.get("tool"),
-                              "why": s.get("why", ""),
-                              "ok": r.get("ok", True),
-                              "result": _trim(r),
-                          })
-
-                      paid = await self._verify(mid, reply_to)
-                      if paid:
-                          mission["status"] = "paid"
-                          self.memory.update_mission(mid, status="paid", money_today=self.memory.money_today())
-                          self.memory.add_lesson(mid, "paid", f"payment verified for: {command}")
-
-                      if not paid and self.memory.money_today() < DAILY_GOAL and it >= 1:
-                          mission["pivots"] += 1
-                          self.memory.update_mission(mid, pivots=mission["pivots"])
-                          try:
-                              piv = await self.planner.pivot(command, mission, tool_specs())
-                          except Exception as e:
-                              piv = {"steps": [], "error": str(e)}
-                          new_plan = (piv.get("steps") or [])[:BATCH]
-                          if new_plan:
-                              await self._say(reply_to, f"No money today -> pivoting to {piv.get('plan_name','Plan B')}")
-                              self.memory.add_lesson(mid, "pivot", f"pivoted: {piv.get('plan_name','')}")
-                          plan = new_plan
-                          continue
-
-                      try:
-                          nxt = await self.planner.next(command, mission, norm, tool_specs())
-                      except Exception as e:
-                          nxt = {"done": True, "summary": f"planner error: {e}"}
-                      if nxt.get("done"):
-                          return self._finish(
-                              mid,
-                              "done",
-                              {"summary": nxt.get("summary", ""), "results": results_all},
-                              reply_to,
-                          )
-                      plan = (nxt.get("steps") or [])[:BATCH]
-
-                  return self._finish(mid, "max_iterations", {"results": results_all}, reply_to)
-
-              async def _run_step(self, step):
-                  name = step.get("tool")
-                  args = step.get("args") or {}
-                  t0 = time.time()
-                  try:
-                      res = await call_tool(name, args)
-                      return {"tool": name, "ok": True, "ms": int((time.time() - t0) * 1000), "result": res}
-                  except Exception as e:
-                      log.exception("tool %s failed", name)
-                      return {"tool": name, "ok": False, "error": str(e), "ms": int((time.time() - t0) * 1000)}
-
-              async def _verify(self, mid, reply_to):
-                  found = False
-                  try:
-                      g = await call_tool("gmail.find_payments", {"since_days": 1})
-                      for h in g.get("hits", []):
-                          for a in h.get("amounts", []):
-                              try:
-                                  amt = float(str(a).replace(",", ""))
-                              except ValueError:
-                                  continue
-                              self.memory.record_payment(mid, "gmail", amt, "USD", ref=h.get("subject", "")[:80], verified=1)
-                              found = True
-                  except Exception as e:
-                      log.debug("gmail verify skipped: %s", e)
-                  try:
-                      m = await call_tool("momo.recent", {"limit": 10})
-                      if m.get("ok") and m.get("body"):
-                          self.memory.record_payment(mid, "momo", 0.0, "UGX", ref=str(m.get("body"))[:80], verified=1)
-                          found = True
-                  except Exception as e:
-                      log.debug("momo verify skipped: %s", e)
-                  try:
-                      s = await call_tool("phone.sms", {"limit": 20})
-                      for msg in s.get("messages", []):
-                          blob = (msg.get("body") or "").lower()
-                          if any(k in blob for k in ("received", "paid", "mpesa", "momo", "deposit")):
-                              self.memory.record_payment(mid, "sms", 0.0, "UGX", ref=(msg.get("body") or "")[:80], verified=1)
-                              found = True
-                              break
-                  except Exception as e:
-                      log.debug("sms verify skipped: %s", e)
-                  if found:
-                      await self._say(reply_to, f"Payment verified. Today total: {self.memory.money_today()}")
-                  return found
-
-              async def _say(self, chat_id, text):
-                  log.info("BOAT> %s", text)
-                  if chat_id:
-                      try:
-                          await call_tool("telegram.send", {"chat_id": str(chat_id), "text": text})
-                      except Exception:
-                          pass
-
-              def _finish(self, mid, status, payload, reply_to):
-                  self.memory.update_mission(mid, status=status, money_today=self.memory.money_today())
-                  if reply_to:
-                      try:
-                          loop = asyncio.get_running_loop()
-                          loop.create_task(self._say(reply_to, f"Mission {mid} -> {status}\n{json.dumps(payload)[:900]}"))
-                      except RuntimeError:
-                          pass
-                  return {"mission_id": mid, "status": status, **payload}
-
-          def _trim(r, n=800):
-              try:
-                  s = json.dumps(r)
-                  return json.loads(s if len(s) <= n else s[:n] + '..."')
-              except Exception:
-                  return str(r)[:n]
-          EOF
-
           cat > boat/web_app.py <<'EOF'
-          from fastapi import FastAPI
+          import os
+          import httpx
+          from fastapi import FastAPI, Request
           from pydantic import BaseModel
-          from .better_me import BetterMe
+          from .better_me import BetterMe, parse_money_goal
+          from .world_scout import search_worldwide_opportunities
 
           app = FastAPI(title="Better Me Employee API")
           me = BetterMe()
@@ -335,11 +278,66 @@ jobs:
               title: str
               details: str = ""
               kind: str = "job"
+              worldwide: bool = True
 
           class Decision(BaseModel):
               accept: bool
 
+          class TelegramCommand(BaseModel):
+              text: str
+              chat_id: str | int | None = None
+
+          async def _send_telegram(chat_id: str | int | None, text: str):
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              target_chat = str(chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+              if not token or not target_chat:
+                  return False
+              try:
+                  async with httpx.AsyncClient(timeout=10.0) as client:
+                      r = await client.post(
+                          f"https://api.telegram.org/bot{token}/sendMessage",
+                          json={"chat_id": target_chat, "text": text[:3900]},
+                      )
+                      return r.status_code == 200
+              except Exception:
+                  return False
+
+          def _release_worldwide_job(text: str, chat_id: str | int | None = None):
+              check = me.evaluate_request(text)
+              if not check["allowed"]:
+                  return {"ok": False, "blocked": True, **check}
+
+              amount, currency = parse_money_goal(text, default_currency=os.environ.get("BETTER_ME_CURRENCY", "USD"))
+              goal_id = me.set_income_goal(text, target_amount=amount, currency=currency, worldwide=True)
+              leads = search_worldwide_opportunities(text, target_amount=amount, currency=currency, limit=5)
+
+              queued_ids = []
+              for lead in leads[:3]:
+                  aid = me.queue_approval(
+                      title=f"[Worldwide {amount:g} {currency}] {lead['title']}",
+                      details=f"url={lead['url']} | notes={lead['notes']} | chat_id={chat_id or ''}",
+                      kind="worldwide_job",
+                  )
+                  queued_ids.append(aid)
+
+              return {
+                  "ok": True,
+                  "blocked": False,
+                  "goal_id": goal_id,
+                  "target_amount": amount,
+                  "currency": currency,
+                  "worldwide": True,
+                  "leads_found": len(leads),
+                  "queued_approval_ids": queued_ids,
+                  "top_leads": leads[:3],
+                  "message": (
+                      f"Released worldwide search for goal '{text}' "
+                      f"(target={amount:g} {currency}). Queued {len(queued_ids)} jobs for boss approval: {queued_ids}"
+                  ),
+              }
+
           @app.get("/")
+          @app.head("/")
           def root():
               return {"ok": True, "service": "better-me", **me.status_summary()}
 
@@ -353,6 +351,8 @@ jobs:
 
           @app.post("/jobs/offer")
           def offer_job(offer: JobOffer):
+              if offer.worldwide:
+                  return _release_worldwide_job(f"{offer.title} {offer.details}".strip())
               check = me.evaluate_request(f"{offer.title} {offer.details}")
               if not check["allowed"]:
                   return {"accepted": False, "blocked": True, **check}
@@ -364,6 +364,57 @@ jobs:
                   "message": f"Job '{offer.title}' queued (id={approval_id}). Waiting for boss approval.",
                   **check,
               }
+
+          @app.post("/jobs/telegram")
+          async def handle_telegram_command(cmd: TelegramCommand):
+              res = _release_worldwide_job(cmd.text, chat_id=cmd.chat_id)
+              if res.get("blocked"):
+                  msg = f"BLOCKED: {res.get('reason')}"
+              else:
+                  lines = [res["message"]]
+                  for item in res.get("top_leads", []):
+                      lines.append(f"- {item['title']}: {item['url']}")
+                  msg = "\n".join(lines)
+              sent = await _send_telegram(cmd.chat_id, msg)
+              return {**res, "telegram_sent": sent}
+
+          @app.post("/telegram/webhook")
+          async def telegram_webhook(request: Request):
+              payload = await request.json()
+              msg = payload.get("message") or payload.get("edited_message") or {}
+              text = (msg.get("text") or "").strip()
+              chat_id = (msg.get("chat") or {}).get("id")
+              if not text:
+                  return {"ok": True, "ignored": True}
+
+              if text.startswith("/approve "):
+                  parts = text.split()
+                  if len(parts) >= 2 and parts[1].isdigit():
+                      updated = me.decide_approval(int(parts[1]), True)
+                      await _send_telegram(chat_id, f"Accepted approval #{parts[1]}: {updated.get('title')}")
+                      return {"ok": True, "action": "approve", "approval": updated}
+
+              if text.startswith("/decline "):
+                  parts = text.split()
+                  if len(parts) >= 2 and parts[1].isdigit():
+                      updated = me.decide_approval(int(parts[1]), False)
+                      await _send_telegram(chat_id, f"Declined approval #{parts[1]}: {updated.get('title')}")
+                      return {"ok": True, "action": "decline", "approval": updated}
+
+              if text == "/status":
+                  st = me.status_summary()
+                  await _send_telegram(chat_id, f"Better Me status: {st}")
+                  return {"ok": True, "action": "status", "status": st}
+
+              res = _release_worldwide_job(text, chat_id=chat_id)
+              if res.get("blocked"):
+                  reply = f"BLOCKED: {res.get('reason')}"
+              else:
+                  reply = res["message"] + "\n" + "\n".join(
+                      f"• {x['title']} -> {x['url']}" for x in res.get("top_leads", [])
+                  )
+              await _send_telegram(chat_id, reply)
+              return {"ok": True, "result": res}
 
           @app.get("/approvals")
           def approvals(status: str | None = None):
@@ -379,28 +430,38 @@ jobs:
           from boat.web_app import app
           EOF
 
-      - name: Install dependencies & verify ASGI app
+      - name: Verify worldwide search, guardrails, and Telegram routes
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           python - <<'EOF'
-          import pathlib, py_compile, sys
+          import pathlib, py_compile, sys, tempfile
           sys.path.insert(0, ".")
 
           for p in sorted(pathlib.Path("boat").rglob("*.py")):
               py_compile.compile(str(p), doraise=True)
 
           from fastapi.testclient import TestClient
-          from app import app
+          from boat.better_me import BetterMe, parse_money_goal
 
+          amt, cur = parse_money_goal("Make $250 worldwide doing remote python gigs")
+          assert amt == 250.0 and cur == "USD"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              bm = BetterMe(db_path=f"{tmp}/test.db")
+              assert bm.evaluate_request("withdraw money with my pin")["allowed"] is False
+              assert bm.evaluate_request("create fake gmail account")["allowed"] is False
+              assert bm.evaluate_request("Find $150 worldwide freelance gigs")["allowed"] is True
+
+          from app import app
           client = TestClient(app)
           assert client.get("/").status_code == 200
+          assert client.head("/").status_code == 200
           assert client.get("/health").status_code == 200
-          bad = client.post("/jobs/offer", json={"title": "Withdraw money with my PIN"})
-          assert bad.json()["blocked"] is True
-          good = client.post("/jobs/offer", json={"title": "Check project files", "details": "Read-only audit"})
-          assert good.json()["waiting_for_boss"] is True
-          print("FULL PRODUCTION CODE VERIFIED")
+          r_tg = client.post("/jobs/telegram", json={"text": "Find $100 worldwide remote python and AI gigs"})
+          assert r_tg.status_code == 200
+          assert r_tg.json()["worldwide"] is True
+          print("WORLDWIDE SEARCH & TELEGRAM WORKFLOW VERIFIED")
           EOF
 
       - name: Commit and push
@@ -408,5 +469,5 @@ jobs:
           git config user.name  "boat-bot"
           git config user.email "boat@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "feat(better-me): full production code with uvicorn ASGI support"
+          git diff --cached --quiet || git commit -m "feat(better-me): add worldwide search and Telegram command endpoints"
           git push
