@@ -1,125 +1,118 @@
-name: BOAT doctor
+name: BOAT verify - present
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  check:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install deps
+      - name: 1. Verify environment & workspace
         run: |
-          pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install httpx
+          echo "=== DATE & PATH ==="
+          date -u
+          pwd
+          echo "=== PYTHON & PIP ==="
+          python --version
+          pip --version
+          pip list
+          echo "=== ROOT & TOP-LEVEL TREE ==="
+          ls -la
+          find . -maxdepth 3 -not -path '*/.*' -o -path './.github*' -o -path './.boat*' | sort
 
-      - name: File inventory
+      - name: 2. Verify expected files & workflows
         run: |
-          echo "===== boat/ files ====="
-          find boat -name "*.py" -type f | sort || echo "no boat/ dir"
-          echo
-          echo "===== workflows ====="
-          find .github/workflows -name "*.yml" -type f | sort || true
-          echo
-          echo "===== root files ====="
-          ls -1 *.txt *.py 2>/dev/null || true
+          echo "=== EXPECTED FILES CHECK ==="
+          for f in main.py bot.py requirements.txt .env .env.example README.md boat.db \
+                   boat/__init__.py boat/memory.py boat/planner.py boat/brain.py boat/run_once.py \
+                   boat/tools/__init__.py boat/tools/shell_tool.py boat/tools/browser_tool.py \
+                   boat/tools/phone_tool.py boat/tools/gmail_tool.py boat/tools/momo_tool.py \
+                   boat/tools/github_tool.py boat/tools/social_tool.py boat/tools/telegram_tool.py \
+                   boat/triggers/__init__.py boat/triggers/telegram_trigger.py boat/triggers/whatsapp_trigger.py; do
+            if [ -e "$f" ]; then
+              size=$(wc -c < "$f" 2>/dev/null || echo "dir")
+              echo "PRESENT  | $f | bytes: $size"
+            else
+              echo "MISSING  | $f"
+            fi
+          done
 
-      - name: Try loading all tools
-        env:
-          BOAT_LLM_KEY:        ${{ secrets.BOAT_LLM_KEY }}
-          BOAT_LLM_BASE:       ${{ secrets.BOAT_LLM_BASE }}
-          BOAT_LLM_MODEL:      ${{ secrets.BOAT_LLM_MODEL }}
-          TELEGRAM_BOT_TOKEN:  ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ALLOWED:    ${{ secrets.TELEGRAM_ALLOWED }}
-          GITHUB_TOKEN:        ${{ secrets.BOAT_GH_TOKEN }}
-          GITHUB_REPOSITORY:   ${{ github.repository }}
-        run: |
-          python - <<'PY'
-          import os, sys, traceback
-          print("=== env check ===")
-          for k in ("BOAT_LLM_KEY","TELEGRAM_BOT_TOKEN","TELEGRAM_ALLOWED","GITHUB_TOKEN"):
-              v = os.environ.get(k,"")
-              print(f"{k}: {'set' if v else 'MISSING'} (len={len(v)})")
-          print()
-          print("=== loading tools ===")
-          try:
-              from boat.tools import load_all, REGISTRY
-              load_all()
-              print()
-              print(f"REGISTRY: {len(REGISTRY)} tools")
-              for name in sorted(REGISTRY.keys()):
-                  print(f"  - {name}")
-          except Exception as e:
-              print(f"FATAL: {e}")
-              traceback.print_exc()
-          PY
+          echo "=== WORKFLOWS CHECK ==="
+          ls -la .github/workflows 2>/dev/null || echo "No .github/workflows directory"
+          ls -la github 2>/dev/null || true
 
-      - name: Test LLM
-        env:
-          BOAT_LLM_KEY:   ${{ secrets.BOAT_LLM_KEY }}
-          BOAT_LLM_BASE:  ${{ secrets.BOAT_LLM_BASE }}
-          BOAT_LLM_MODEL: ${{ secrets.BOAT_LLM_MODEL }}
+      - name: 3. Verify requirements.txt & boat.db
         run: |
-          python - <<'PY'
-          import asyncio, os, httpx
-          base = os.environ.get("BOAT_LLM_BASE","https://api.groq.com/openai/v1").rstrip("/")
-          key  = os.environ.get("BOAT_LLM_KEY","")
-          if not key:
-              print("LLM KEY MISSING"); raise SystemExit(0)
-          async def main():
-              async with httpx.AsyncClient(timeout=30) as c:
-                  r = await c.get(f"{base}/models",
-                                  headers={"Authorization": f"Bearer {key}"})
-                  print("GET /models:", r.status_code)
-                  if r.status_code == 200:
-                      ids = [m.get("id","") for m in r.json().get("data",[])]
-                      print("available:", ids[:10])
-                      if not ids:
-                          return
-                      model = os.environ.get("BOAT_LLM_MODEL") or ids[0]
-                      r2 = await c.post(f"{base}/chat/completions",
-                          headers={"Authorization": f"Bearer {key}"},
-                          json={"model": model,
-                                "messages":[{"role":"user","content":"say ok"}],
-                                "max_tokens":10})
-                      print("POST chat:", r2.status_code)
-                      print("body:", r2.text[:300])
-          asyncio.run(main())
-          PY
-
-      - name: Test Telegram
-        env:
-          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          CHAT:  ${{ secrets.TELEGRAM_ALLOWED }}
-        run: |
-          if [ -z "$TOKEN" ] || [ -z "$CHAT" ]; then
-            echo "Telegram secrets missing"; exit 0
+          echo "=== REQUIREMENTS.TXT ==="
+          if [ -f requirements.txt ]; then
+            cat requirements.txt
+            python -m pip install --dry-run -r requirements.txt || true
+          else
+            echo "No requirements.txt found"
           fi
-          curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-            -d chat_id="${CHAT}" \
-            -d text="🩺 BOAT doctor: all checks done. See the workflow log for details." \
-            | head -c 300
-          echo
 
-      - name: Summary
-        if: always()
+          echo "=== BOAT.DB CHECK ==="
+          if [ -f boat.db ]; then
+            python - <<'EOF'
+          import sqlite3
+          conn = sqlite3.connect("boat.db")
+          cur = conn.cursor()
+          tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+          print("SQLite tables in boat.db:", tables)
+          for t in tables:
+              cnt = cur.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+              print(f"  - {t}: {cnt} rows")
+          conn.close()
+          EOF
+          else
+            echo "No boat.db found"
+          fi
+
+      - name: 4. Verify Python syntax & imports (skipping Telegram)
         run: |
-          echo "=== SUMMARY ==="
-          echo "Look above for:"
-          echo "  1. Which boat/*.py files exist"
-          echo "  2. Which tools registered (OK/FAIL lines)"
-          echo "  3. LLM /models status and available models"
-          echo "  4. POST chat status (200 = LLM works)"
-          echo "  5. Telegram message ID (if reachable)"
+          python - <<'EOF'
+          import importlib, pathlib, py_compile, sys
+
+          sys.path.insert(0, ".")
+          py_files = sorted(pathlib.Path("boat").rglob("*.py")) if pathlib.Path("boat").exists() else []
+          print(f"Found {len(py_files)} Python files under boat/")
+
+          for p in py_files:
+              try:
+                  py_compile.compile(str(p), doraise=True)
+                  print(f"SYNTAX OK | {p}")
+              except Exception as e:
+                  print(f"SYNTAX ERR | {p} -> {e}")
+
+          modules = [
+              "boat.memory",
+              "boat.planner",
+              "boat.tools",
+              "boat.tools.shell_tool",
+              "boat.tools.browser_tool",
+              "boat.tools.phone_tool",
+              "boat.tools.gmail_tool",
+              "boat.tools.momo_tool",
+              "boat.tools.github_tool",
+              "boat.tools.social_tool",
+              "boat.triggers.whatsapp_trigger",
+              "boat.brain",
+              "boat.run_once",
+          ]
+          for mod in modules:
+              try:
+                  importlib.import_module(mod)
+                  print(f"IMPORT OK | {mod}")
+              except Exception as e:
+                  print(f"IMPORT ERR | {mod} -> {e}")
+          EOF
