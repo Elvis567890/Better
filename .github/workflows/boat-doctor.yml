@@ -1,4 +1,998 @@
-name: Boat Trigger & Employee Workflow
+import argparse
+import os
+from pathlib import Path
+from typing import Dict
+
+EMPLOYEE_WORKFLOW_SOURCE = '''import json
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+DB_PATH = os.getenv("BETTER_ME_DB_PATH", "boat.db")
+
+ALLOWED_STAGES = [
+    "pending_approval",
+    "approved",
+    "working",
+    "ready_to_bill",
+    "awaiting_payment",
+    "paid",
+    "declined",
+]
+
+FORBIDDEN_KEY_WORDS = (
+    "pin",
+    "password",
+    "passwd",
+    "secret",
+    "cvv",
+    "otp",
+    "withdrawal",
+    "withdraw",
+)
+FAKE_ACCOUNT_PATTERNS = (
+    r"\\bfake\\s+(gmail|google|whatsapp|account|email)\\b",
+    r"\\bburner\\s+(gmail|whatsapp|account|email)\\b",
+    r"\\bcreate\\s+(a\\s+)?fake\\b",
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_employee_tables() -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS employee_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_text TEXT NOT NULL,
+                target_amount TEXT DEFAULT '',
+                payout_label TEXT DEFAULT '',
+                stage TEXT NOT NULL DEFAULT 'pending_approval',
+                plan_json TEXT NOT NULL,
+                deliverables_json TEXT NOT NULL,
+                payment_note TEXT NOT NULL,
+                handoff_notes_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS employee_job_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES employee_jobs(id)
+            )
+            """
+        )
+        conn.commit()
+
+
+def validate_guardrails(
+    text: str, extra_fields: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
+    lowered = (text or "").lower()
+    for pat in FAKE_ACCOUNT_PATTERNS:
+        if re.search(pat, lowered):
+            return (
+                "Blocked by guardrail: creating fake or burner accounts "
+                "(Gmail/WhatsApp/other) is not allowed."
+            )
+
+    if extra_fields:
+        for k, v in extra_fields.items():
+            k_low = str(k).lower()
+            if any(word in k_low for word in FORBIDDEN_KEY_WORDS):
+                return f"Blocked by guardrail: '{k}' is not permitted."
+            if isinstance(v, str) and re.search(
+                r"\\b(pin|password|otp)\\b\\s*[:=]?\\s*\\S+", v.lower()
+            ):
+                return (
+                    "Blocked by guardrail: PINs, passwords, or OTPs must never "
+                    "be stored or processed."
+                )
+    return None
+
+
+def sanitize_payout_label(payout_label: str) -> str:
+    cleaned = (payout_label or "").strip()
+    if not cleaned:
+        return "Receiving account to be confirmed by employer before sending invoice"
+    cleaned = re.sub(
+        r"(?i)\\b(pin|password|pass|otp|cvv)\\b\\s*[:=]\\s*\\S+", "[REDACTED]", cleaned
+    )
+    return cleaned[:160]
+
+
+def _extract_target_amount(goal_text: str) -> str:
+    match = re.search(
+        r"(\\$|USD\\s*|RWF\\s*|FRW\\s*)?\\d[\\d,]*(?:\\.\\d{1,2})?\\s*(USD|RWF|FRW|\\$)?",
+        goal_text,
+        re.I,
+    )
+    return match.group(0).strip() if match else "As agreed with client"
+
+
+def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str, Any]:
+    safe_payout = sanitize_payout_label(payout_label)
+    amount = _extract_target_amount(goal_text)
+
+    plan_steps = [
+        "1. Clarify exact outcome & scope: define what 'done' looks like, deadline, and target buyer/user.",
+        "2. Research & benchmark: check real market demand, tools needed, and fast delivery shortcuts.",
+        "3. Build core work asset: draft/assemble the concrete deliverable, script, setup, or offer.",
+        "4. Verify quality & human handoff: employer reviews/logs into real platform, delivers work, and sends payment note.",
+        "5. Track payment & close out: confirm funds landed in the receiving account and log job completion.",
+    ]
+
+    deliverables = {
+        "client_pitch_draft": (
+            f"Hi — I can help you achieve '{goal_text}'. I work fast with structured "
+            f"milestones and clear deliverables. Estimated target/rate: {amount}. Once the "
+            f"agreed deliverable is ready, I'll share clear payment instructions."
+        ),
+        "work_checklist": [
+            f"Define exact deliverable for goal: {goal_text}",
+            "Gather required inputs/assets from client or workspace",
+            "Complete first working draft/build and test edge cases",
+            "Prepare final handoff summary and payment request",
+        ],
+        "execution_notes": (
+            "Focus on a concrete, high-value outcome rather than generic text—clients pay "
+            "for working solutions, clear execution, and reliable follow-through."
+        ),
+    }
+
+    payment_note = (
+        "Payment Request Summary\\n"
+        f"Goal / Work Item: {goal_text}\\n"
+        f"Amount: {amount}\\n"
+        f"Receiving Account: {safe_payout}\\n"
+        "Note: Send payment only on your real, verified account after reviewing the completed work."
+    )
+
+    handoff_notes = [
+        "Server/bot prepares plans, checklists, drafts, and job tracking automatically.",
+        "Employer (you) performs real account logins, external outreach/submission, and final payment confirmation.",
+        "No PINs, passwords, withdrawals, or fake accounts are ever used.",
+    ]
+
+    return {
+        "target_amount": amount,
+        "payout_label": safe_payout,
+        "plan_steps": plan_steps,
+        "deliverables": deliverables,
+        "payment_note": payment_note,
+        "handoff_notes": handoff_notes,
+    }
+
+
+def create_job(
+    goal_text: str, payout_label: str = "", auto_approve: bool = False
+) -> Dict[str, Any]:
+    init_employee_tables()
+    err = validate_guardrails(goal_text, {"payout_label": payout_label})
+    if err:
+        return {"ok": False, "error": err}
+
+    pkg = build_execution_package(goal_text, payout_label=payout_label)
+    now = _now_iso()
+    initial_stage = "approved" if auto_approve else "pending_approval"
+
+    with _connect() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO employee_jobs (
+                goal_text, target_amount, payout_label, stage,
+                plan_json, deliverables_json, payment_note, handoff_notes_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                goal_text.strip(),
+                pkg["target_amount"],
+                pkg["payout_label"],
+                initial_stage,
+                json.dumps(pkg["plan_steps"]),
+                json.dumps(pkg["deliverables"]),
+                pkg["payment_note"],
+                json.dumps(pkg["handoff_notes"]),
+                now,
+                now,
+            ),
+        )
+        job_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "created", f"Created job in stage '{initial_stage}'", now),
+        )
+        if auto_approve:
+            conn.execute(
+                "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+                (job_id, "approved", "Auto-approved on creation", now),
+            )
+        conn.commit()
+
+    return get_job(job_id)
+
+
+def transition_job(job_id: int, new_stage: str, note: str = "") -> Dict[str, Any]:
+    init_employee_tables()
+    if new_stage not in ALLOWED_STAGES:
+        return {
+            "ok": False,
+            "error": f"Invalid stage '{new_stage}'. Allowed: {ALLOWED_STAGES}",
+        }
+
+    err = validate_guardrails(note)
+    if err:
+        return {"ok": False, "error": err}
+
+    now = _now_iso()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, stage FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+
+        conn.execute(
+            "UPDATE employee_jobs SET stage = ?, updated_at = ? WHERE id = ?",
+            (new_stage, now, job_id),
+        )
+        detail = f"Stage changed: {row['stage']} -> {new_stage}" + (
+            f" | {note}" if note else ""
+        )
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "stage_change", detail, now),
+        )
+        conn.commit()
+
+    return get_job(job_id)
+
+
+def set_job_payout(job_id: int, payout_label: str) -> Dict[str, Any]:
+    init_employee_tables()
+    err = validate_guardrails(payout_label, {"payout_label": payout_label})
+    if err:
+        return {"ok": False, "error": err}
+
+    safe_payout = sanitize_payout_label(payout_label)
+    now = _now_iso()
+
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT goal_text, target_amount FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+
+        updated_payment_note = (
+            "Payment Request Summary\\n"
+            f"Goal / Work Item: {row['goal_text']}\\n"
+            f"Amount: {row['target_amount']}\\n"
+            f"Receiving Account: {safe_payout}\\n"
+            "Note: Send payment only on your real, verified account after reviewing the completed work."
+        )
+        conn.execute(
+            "UPDATE employee_jobs SET payout_label = ?, payment_note = ?, updated_at = ? WHERE id = ?",
+            (safe_payout, updated_payment_note, now, job_id),
+        )
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "payout_updated", f"Receiving label set to: {safe_payout}", now),
+        )
+        conn.commit()
+
+    return get_job(job_id)
+
+
+def get_job(job_id: int) -> Dict[str, Any]:
+    init_employee_tables()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+        logs = conn.execute(
+            "SELECT event_type, detail, created_at FROM employee_job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 10",
+            (job_id,),
+        ).fetchall()
+
+    return {
+        "ok": True,
+        "job": {
+            "id": row["id"],
+            "goal_text": row["goal_text"],
+            "target_amount": row["target_amount"],
+            "payout_label": row["payout_label"],
+            "stage": row["stage"],
+            "plan_steps": json.loads(row["plan_json"]),
+            "deliverables": json.loads(row["deliverables_json"]),
+            "payment_note": row["payment_note"],
+            "handoff_notes": json.loads(row["handoff_notes_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "recent_logs": [dict(r) for r in logs],
+        },
+    }
+
+
+def list_jobs(limit: int = 10) -> List[Dict[str, Any]]:
+    init_employee_tables()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, goal_text, target_amount, stage, payout_label, updated_at FROM employee_jobs ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def format_job_telegram_message(job_payload: Dict[str, Any]) -> str:
+    if not job_payload.get("ok"):
+        return f"⚠️ {job_payload.get('error', 'Action failed.')}"
+
+    job = job_payload["job"]
+    steps_txt = "\\n".join(job["plan_steps"])
+    checklist_txt = "\\n".join(f"• {item}" for item in job["deliverables"]["work_checklist"])
+    handoff_txt = "\\n".join(f"• {h}" for h in job["handoff_notes"])
+
+    return (
+        f"👔 Better Me Employee — Job #{job['id']} [{job['stage']}]\\n"
+        f"Goal: {job['goal_text']}\\n"
+        f"Target: {job['target_amount']} | Payout Ref: {job['payout_label']}\\n\\n"
+        f"📋 Execution Plan:\\n{steps_txt}\\n\\n"
+        f"✅ Work Checklist:\\n{checklist_txt}\\n\\n"
+        f"💬 Pitch Draft:\\n{job['deliverables']['client_pitch_draft']}\\n\\n"
+        f"💳 Payment Request Draft:\\n{job['payment_note']}\\n\\n"
+        f"🤝 Role & Guardrails:\\n{handoff_txt}\\n\\n"
+        f"Commands: /job_approve {job['id']} | /job_work {job['id']} | /job_bill {job['id']} | /job_paid {job['id']}"
+    )
+'''
+
+EMPLOYEE_TELEGRAM_HANDLERS_SOURCE = '''from typing import Optional
+
+from employee_workflow import (
+    create_job,
+    format_job_telegram_message,
+    get_job,
+    list_jobs,
+    set_job_payout,
+    transition_job,
+)
+
+
+def _parse_job_id(raw: str) -> Optional[int]:
+    token = raw.strip().lstrip("#")
+    if not token.isdigit():
+        return None
+    return int(token)
+
+
+def handle_employee_telegram_command(text: str) -> Optional[str]:
+    msg = (text or "").strip()
+    if not msg:
+        return None
+
+    if msg.startswith("/work "):
+        goal = msg[6:].strip()
+        if not goal:
+            return "Usage: /work <your goal or paid job>"
+        return format_job_telegram_message(create_job(goal))
+
+    for prefix, stage, label in (
+        ("/job_approve ", "approved", "Approved by employer"),
+        ("/job_work ", "working", "Started execution"),
+        ("/job_bill ", "awaiting_payment", "Ready to send payment note"),
+        ("/job_paid ", "paid", "Employer confirmed payment received"),
+    ):
+        if msg.startswith(prefix):
+            job_id = _parse_job_id(msg[len(prefix) :])
+            if job_id is None:
+                return f"Usage: {prefix.strip()} <job_id>"
+            return format_job_telegram_message(transition_job(job_id, stage, label))
+
+    if msg.startswith("/job_payout "):
+        parts = msg.split(maxsplit=2)
+        if len(parts) < 3:
+            return "Usage: /job_payout <job_id> <safe receiving account label>"
+        job_id = _parse_job_id(parts[1])
+        if job_id is None:
+            return "Usage: /job_payout <job_id> <safe receiving account label>"
+        return format_job_telegram_message(set_job_payout(job_id, parts[2]))
+
+    if msg.startswith("/job "):
+        job_id = _parse_job_id(msg[5:])
+        if job_id is None:
+            return "Usage: /job <job_id>"
+        return format_job_telegram_message(get_job(job_id))
+
+    if msg == "/jobs":
+        jobs = list_jobs(limit=8)
+        if not jobs:
+            return "No employee jobs yet. Send /work <your goal> to start one."
+        lines = [
+            f"#{j['id']} [{j['stage']}] {j['goal_text']} ({j['target_amount']})"
+            for j in jobs
+        ]
+        return "📂 Recent Employee Jobs:\\n" + "\\n".join(lines)
+
+    return None
+'''
+
+SCAFFOLD_SCRIPT_SOURCE = '''import argparse
+import os
+from pathlib import Path
+
+from write_missing_files import create_all_missing_files
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Scaffold Better Me employee workflow files."
+    )
+    parser.add_argument(
+        "--dir",
+        default=os.getenv("BETTER_ME_TARGET_DIR", "."),
+        help="Target directory for employee workflow modules",
+    )
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="Repository root directory",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files instead of skipping them",
+    )
+    args = parser.parse_args()
+    create_all_missing_files(
+        target_dir=Path(args.dir).resolve(),
+        repo_root=Path(args.root).resolve(),
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+BOAT_TRIGGER_WORKFLOW_SOURCE = '''name: Boat Trigger & Employee Workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_dir:
+        description: "Directory to write employee workflow files"
+        required: false
+        default: "."
+      force:
+        description: "Overwrite existing files if true"
+        required: false
+        default: "false"
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-scaffold:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Ensure write_missing_files.py exists and run it
+        env:
+          TARGET_DIR: ${{ inputs.target_dir }}
+          FORCE_OVERWRITE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ ! -f write_missing_files.py ]; then
+            cat <<'EOF' > write_missing_files.py
+import argparse
+import os
+from pathlib import Path
+from typing import Dict
+
+EMPLOYEE_WORKFLOW_SOURCE = """import json
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+DB_PATH = os.getenv("BETTER_ME_DB_PATH", "boat.db")
+
+ALLOWED_STAGES = [
+    "pending_approval",
+    "approved",
+    "working",
+    "ready_to_bill",
+    "awaiting_payment",
+    "paid",
+    "declined",
+]
+
+FORBIDDEN_KEY_WORDS = (
+    "pin",
+    "password",
+    "passwd",
+    "secret",
+    "cvv",
+    "otp",
+    "withdrawal",
+    "withdraw",
+)
+FAKE_ACCOUNT_PATTERNS = (
+    r"\\bfake\\s+(gmail|google|whatsapp|account|email)\\b",
+    r"\\bburner\\s+(gmail|whatsapp|account|email)\\b",
+    r"\\bcreate\\s+(a\\s+)?fake\\b",
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_employee_tables() -> None:
+    with _connect() as conn:
+        conn.execute(
+            \"\"\"
+            CREATE TABLE IF NOT EXISTS employee_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_text TEXT NOT NULL,
+                target_amount TEXT DEFAULT '',
+                payout_label TEXT DEFAULT '',
+                stage TEXT NOT NULL DEFAULT 'pending_approval',
+                plan_json TEXT NOT NULL,
+                deliverables_json TEXT NOT NULL,
+                payment_note TEXT NOT NULL,
+                handoff_notes_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            \"\"\"
+        )
+        conn.execute(
+            \"\"\"
+            CREATE TABLE IF NOT EXISTS employee_job_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES employee_jobs(id)
+            )
+            \"\"\"
+        )
+        conn.commit()
+
+
+def validate_guardrails(
+    text: str, extra_fields: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
+    lowered = (text or "").lower()
+    for pat in FAKE_ACCOUNT_PATTERNS:
+        if re.search(pat, lowered):
+            return (
+                "Blocked by guardrail: creating fake or burner accounts "
+                "(Gmail/WhatsApp/other) is not allowed."
+            )
+
+    if extra_fields:
+        for k, v in extra_fields.items():
+            k_low = str(k).lower()
+            if any(word in k_low for word in FORBIDDEN_KEY_WORDS):
+                return f"Blocked by guardrail: '{k}' is not permitted."
+            if isinstance(v, str) and re.search(
+                r"\\b(pin|password|otp)\\b\\s*[:=]?\\s*\\S+", v.lower()
+            ):
+                return (
+                    "Blocked by guardrail: PINs, passwords, or OTPs must never "
+                    "be stored or processed."
+                )
+    return None
+
+
+def sanitize_payout_label(payout_label: str) -> str:
+    cleaned = (payout_label or "").strip()
+    if not cleaned:
+        return "Receiving account to be confirmed by employer before sending invoice"
+    cleaned = re.sub(
+        r"(?i)\\b(pin|password|pass|otp|cvv)\\b\\s*[:=]\\s*\\S+", "[REDACTED]", cleaned
+    )
+    return cleaned[:160]
+
+
+def _extract_target_amount(goal_text: str) -> str:
+    match = re.search(
+        r"(\\$|USD\\s*|RWF\\s*|FRW\\s*)?\\d[\\d,]*(?:\\.\\d{1,2})?\\s*(USD|RWF|FRW|\\$)?",
+        goal_text,
+        re.I,
+    )
+    return match.group(0).strip() if match else "As agreed with client"
+
+
+def build_execution_package(goal_text: str, payout_label: str = "") -> Dict[str, Any]:
+    safe_payout = sanitize_payout_label(payout_label)
+    amount = _extract_target_amount(goal_text)
+
+    plan_steps = [
+        "1. Clarify exact outcome & scope: define what 'done' looks like, deadline, and target buyer/user.",
+        "2. Research & benchmark: check real market demand, tools needed, and fast delivery shortcuts.",
+        "3. Build core work asset: draft/assemble the concrete deliverable, script, setup, or offer.",
+        "4. Verify quality & human handoff: employer reviews/logs into real platform, delivers work, and sends payment note.",
+        "5. Track payment & close out: confirm funds landed in the receiving account and log job completion.",
+    ]
+
+    deliverables = {
+        "client_pitch_draft": (
+            f"Hi — I can help you achieve '{goal_text}'. I work fast with structured "
+            f"milestones and clear deliverables. Estimated target/rate: {amount}. Once the "
+            f"agreed deliverable is ready, I'll share clear payment instructions."
+        ),
+        "work_checklist": [
+            f"Define exact deliverable for goal: {goal_text}",
+            "Gather required inputs/assets from client or workspace",
+            "Complete first working draft/build and test edge cases",
+            "Prepare final handoff summary and payment request",
+        ],
+        "execution_notes": (
+            "Focus on a concrete, high-value outcome rather than generic text—clients pay "
+            "for working solutions, clear execution, and reliable follow-through."
+        ),
+    }
+
+    payment_note = (
+        "Payment Request Summary\\n"
+        f"Goal / Work Item: {goal_text}\\n"
+        f"Amount: {amount}\\n"
+        f"Receiving Account: {safe_payout}\\n"
+        "Note: Send payment only on your real, verified account after reviewing the completed work."
+    )
+
+    handoff_notes = [
+        "Server/bot prepares plans, checklists, drafts, and job tracking automatically.",
+        "Employer (you) performs real account logins, external outreach/submission, and final payment confirmation.",
+        "No PINs, passwords, withdrawals, or fake accounts are ever used.",
+    ]
+
+    return {
+        "target_amount": amount,
+        "payout_label": safe_payout,
+        "plan_steps": plan_steps,
+        "deliverables": deliverables,
+        "payment_note": payment_note,
+        "handoff_notes": handoff_notes,
+    }
+
+
+def create_job(
+    goal_text: str, payout_label: str = "", auto_approve: bool = False
+) -> Dict[str, Any]:
+    init_employee_tables()
+    err = validate_guardrails(goal_text, {"payout_label": payout_label})
+    if err:
+        return {"ok": False, "error": err}
+
+    pkg = build_execution_package(goal_text, payout_label=payout_label)
+    now = _now_iso()
+    initial_stage = "approved" if auto_approve else "pending_approval"
+
+    with _connect() as conn:
+        cur = conn.execute(
+            \"\"\"
+            INSERT INTO employee_jobs (
+                goal_text, target_amount, payout_label, stage,
+                plan_json, deliverables_json, payment_note, handoff_notes_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            \"\"\",
+            (
+                goal_text.strip(),
+                pkg["target_amount"],
+                pkg["payout_label"],
+                initial_stage,
+                json.dumps(pkg["plan_steps"]),
+                json.dumps(pkg["deliverables"]),
+                pkg["payment_note"],
+                json.dumps(pkg["handoff_notes"]),
+                now,
+                now,
+            ),
+        )
+        job_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "created", f"Created job in stage '{initial_stage}'", now),
+        )
+        if auto_approve:
+            conn.execute(
+                "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+                (job_id, "approved", "Auto-approved on creation", now),
+            )
+        conn.commit()
+
+    return get_job(job_id)
+
+
+def transition_job(job_id: int, new_stage: str, note: str = "") -> Dict[str, Any]:
+    init_employee_tables()
+    if new_stage not in ALLOWED_STAGES:
+        return {
+            "ok": False,
+            "error": f"Invalid stage '{new_stage}'. Allowed: {ALLOWED_STAGES}",
+        }
+
+    err = validate_guardrails(note)
+    if err:
+        return {"ok": False, "error": err}
+
+    now = _now_iso()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, stage FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+
+        conn.execute(
+            "UPDATE employee_jobs SET stage = ?, updated_at = ? WHERE id = ?",
+            (new_stage, now, job_id),
+        )
+        detail = f"Stage changed: {row['stage']} -> {new_stage}" + (
+            f" | {note}" if note else ""
+        )
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "stage_change", detail, now),
+        )
+        conn.commit()
+
+    return get_job(job_id)
+
+
+def set_job_payout(job_id: int, payout_label: str) -> Dict[str, Any]:
+    init_employee_tables()
+    err = validate_guardrails(payout_label, {"payout_label": payout_label})
+    if err:
+        return {"ok": False, "error": err}
+
+    safe_payout = sanitize_payout_label(payout_label)
+    now = _now_iso()
+
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT goal_text, target_amount FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+
+        updated_payment_note = (
+            "Payment Request Summary\\n"
+            f"Goal / Work Item: {row['goal_text']}\\n"
+            f"Amount: {row['target_amount']}\\n"
+            f"Receiving Account: {safe_payout}\\n"
+            "Note: Send payment only on your real, verified account after reviewing the completed work."
+        )
+        conn.execute(
+            "UPDATE employee_jobs SET payout_label = ?, payment_note = ?, updated_at = ? WHERE id = ?",
+            (safe_payout, updated_payment_note, now, job_id),
+        )
+        conn.execute(
+            "INSERT INTO employee_job_logs (job_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, "payout_updated", f"Receiving label set to: {safe_payout}", now),
+        )
+        conn.commit()
+
+    return get_job(job_id)
+
+
+def get_job(job_id: int) -> Dict[str, Any]:
+    init_employee_tables()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM employee_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": f"Job #{job_id} not found."}
+        logs = conn.execute(
+            "SELECT event_type, detail, created_at FROM employee_job_logs WHERE job_id = ? ORDER BY id DESC LIMIT 10",
+            (job_id,),
+        ).fetchall()
+
+    return {
+        "ok": True,
+        "job": {
+            "id": row["id"],
+            "goal_text": row["goal_text"],
+            "target_amount": row["target_amount"],
+            "payout_label": row["payout_label"],
+            "stage": row["stage"],
+            "plan_steps": json.loads(row["plan_json"]),
+            "deliverables": json.loads(row["deliverables_json"]),
+            "payment_note": row["payment_note"],
+            "handoff_notes": json.loads(row["handoff_notes_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "recent_logs": [dict(r) for r in logs],
+        },
+    }
+
+
+def list_jobs(limit: int = 10) -> List[Dict[str, Any]]:
+    init_employee_tables()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT id, goal_text, target_amount, stage, payout_label, updated_at FROM employee_jobs ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def format_job_telegram_message(job_payload: Dict[str, Any]) -> str:
+    if not job_payload.get("ok"):
+        return f"⚠️ {job_payload.get('error', 'Action failed.')}"
+
+    job = job_payload["job"]
+    steps_txt = "\\n".join(job["plan_steps"])
+    checklist_txt = "\\n".join(f"• {item}" for item in job["deliverables"]["work_checklist"])
+    handoff_txt = "\\n".join(f"• {h}" for h in job["handoff_notes"])
+
+    return (
+        f"👔 Better Me Employee — Job #{job['id']} [{job['stage']}]\\n"
+        f"Goal: {job['goal_text']}\\n"
+        f"Target: {job['target_amount']} | Payout Ref: {job['payout_label']}\\n\\n"
+        f"📋 Execution Plan:\\n{steps_txt}\\n\\n"
+        f"✅ Work Checklist:\\n{checklist_txt}\\n\\n"
+        f"💬 Pitch Draft:\\n{job['deliverables']['client_pitch_draft']}\\n\\n"
+        f"💳 Payment Request Draft:\\n{job['payment_note']}\\n\\n"
+        f"🤝 Role & Guardrails:\\n{handoff_txt}\\n\\n"
+        f"Commands: /job_approve {job['id']} | /job_work {job['id']} | /job_bill {job['id']} | /job_paid {job['id']}"
+    )
+"""
+
+EMPLOYEE_TELEGRAM_HANDLERS_SOURCE = """from typing import Optional
+
+from employee_workflow import (
+    create_job,
+    format_job_telegram_message,
+    get_job,
+    list_jobs,
+    set_job_payout,
+    transition_job,
+)
+
+
+def _parse_job_id(raw: str) -> Optional[int]:
+    token = raw.strip().lstrip("#")
+    if not token.isdigit():
+        return None
+    return int(token)
+
+
+def handle_employee_telegram_command(text: str) -> Optional[str]:
+    msg = (text or "").strip()
+    if not msg:
+        return None
+
+    if msg.startswith("/work "):
+        goal = msg[6:].strip()
+        if not goal:
+            return "Usage: /work <your goal or paid job>"
+        return format_job_telegram_message(create_job(goal))
+
+    for prefix, stage, label in (
+        ("/job_approve ", "approved", "Approved by employer"),
+        ("/job_work ", "working", "Started execution"),
+        ("/job_bill ", "awaiting_payment", "Ready to send payment note"),
+        ("/job_paid ", "paid", "Employer confirmed payment received"),
+    ):
+        if msg.startswith(prefix):
+            job_id = _parse_job_id(msg[len(prefix) :])
+            if job_id is None:
+                return f"Usage: {prefix.strip()} <job_id>"
+            return format_job_telegram_message(transition_job(job_id, stage, label))
+
+    if msg.startswith("/job_payout "):
+        parts = msg.split(maxsplit=2)
+        if len(parts) < 3:
+            return "Usage: /job_payout <job_id> <safe receiving account label>"
+        job_id = _parse_job_id(parts[1])
+        if job_id is None:
+            return "Usage: /job_payout <job_id> <safe receiving account label>"
+        return format_job_telegram_message(set_job_payout(job_id, parts[2]))
+
+    if msg.startswith("/job "):
+        job_id = _parse_job_id(msg[5:])
+        if job_id is None:
+            return "Usage: /job <job_id>"
+        return format_job_telegram_message(get_job(job_id))
+
+    if msg == "/jobs":
+        jobs = list_jobs(limit=8)
+        if not jobs:
+            return "No employee jobs yet. Send /work <your goal> to start one."
+        lines = [
+            f"#{j['id']} [{j['stage']}] {j['goal_text']} ({j['target_amount']})"
+            for j in jobs
+        ]
+        return "📂 Recent Employee Jobs:\\n" + "\\n".join(lines)
+
+    return None
+"""
+
+SCAFFOLD_SCRIPT_SOURCE = """import argparse
+import os
+from pathlib import Path
+
+from write_missing_files import create_all_missing_files
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Scaffold Better Me employee workflow files."
+    )
+    parser.add_argument(
+        "--dir",
+        default=os.getenv("BETTER_ME_TARGET_DIR", "."),
+        help="Target directory for employee workflow modules",
+    )
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="Repository root directory",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files instead of skipping them",
+    )
+    args = parser.parse_args()
+    create_all_missing_files(
+        target_dir=Path(args.dir).resolve(),
+        repo_root=Path(args.root).resolve(),
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+BOAT_TRIGGER_WORKFLOW_SOURCE = """name: Boat Trigger & Employee Workflow
 
 on:
   workflow_dispatch:
@@ -63,3 +1057,166 @@ jobs:
           else
             echo "No file changes needed."
           fi
+"""
+
+
+def write_file_if_missing(file_path: Path, content: str, force: bool = False) -> None:
+    existed = file_path.exists()
+    if existed and not force:
+        print(f"[SKIP - ALREADY EXISTS] {file_path}")
+        return
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(content, encoding="utf-8")
+    action = "OVERWROTE" if existed else "WROTE - WAS MISSING"
+    print(f"[{action}] {file_path}")
+
+
+def create_all_missing_files(
+    target_dir: Path, repo_root: Path, force: bool = False
+) -> None:
+    self_path = Path(__file__).resolve() if "__file__" in globals() else None
+    self_content = (
+        self_path.read_text(encoding="utf-8")
+        if self_path and self_path.exists()
+        else ""
+    )
+
+    files_map: Dict[Path, str] = {
+        repo_root / "write_missing_files.py": self_content,
+        repo_root / "scaffold_better_me_employee.py": SCAFFOLD_SCRIPT_SOURCE,
+        repo_root / ".github" / "workflows" / "boat-trigger.yml": BOAT_TRIGGER_WORKFLOW_SOURCE,
+        target_dir / "employee_workflow.py": EMPLOYEE_WORKFLOW_SOURCE,
+        target_dir / "employee_telegram_handlers.py": EMPLOYEE_TELEGRAM_HANDLERS_SOURCE,
+    }
+
+    for path, content in files_map.items():
+        if not content:
+            continue
+        write_file_if_missing(path, content, force=force)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Check each needed file and write missing ones (or overwrite with --force)."
+    )
+    parser.add_argument(
+        "--dir",
+        default=os.getenv("BETTER_ME_TARGET_DIR", "."),
+        help="Target directory for employee_workflow.py and employee_telegram_handlers.py",
+    )
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="Repository root directory for scaffold_better_me_employee.py and .github/workflows/boat-trigger.yml",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files instead of skipping them",
+    )
+    args = parser.parse_args()
+    create_all_missing_files(
+        target_dir=Path(args.dir).resolve(),
+        repo_root=Path(args.root).resolve(),
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()
+EOF
+          fi
+          DIR_VAL="${TARGET_DIR:-.}"
+          FORCE_FLAG=""
+          if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python write_missing_files.py --dir "$DIR_VAL" $FORCE_FLAG
+
+      - name: Verify Python syntax
+        env:
+          TARGET_DIR: ${{ inputs.target_dir }}
+        run: |
+          set -euo pipefail
+          DIR_VAL="${TARGET_DIR:-.}"
+          python -m py_compile write_missing_files.py scaffold_better_me_employee.py "${DIR_VAL}/employee_workflow.py" "${DIR_VAL}/employee_telegram_handlers.py"
+
+      - name: Commit newly created or updated files if any
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: sync employee workflow files"
+            git push
+          else
+            echo "No file changes needed."
+          fi
+'''
+
+
+def write_file_if_missing(file_path: Path, content: str, force: bool = False) -> None:
+    existed = file_path.exists()
+    if existed and not force:
+        print(f"[SKIP - ALREADY EXISTS] {file_path}")
+        return
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(content, encoding="utf-8")
+    action = "OVERWROTE" if existed else "WROTE - WAS MISSING"
+    print(f"[{action}] {file_path}")
+
+
+def create_all_missing_files(
+    target_dir: Path, repo_root: Path, force: bool = False
+) -> None:
+    self_path = Path(__file__).resolve() if "__file__" in globals() else None
+    self_content = (
+        self_path.read_text(encoding="utf-8")
+        if self_path and self_path.exists()
+        else ""
+    )
+
+    files_map: Dict[Path, str] = {
+        repo_root / "write_missing_files.py": self_content,
+        repo_root / "scaffold_better_me_employee.py": SCAFFOLD_SCRIPT_SOURCE,
+        repo_root / ".github" / "workflows" / "boat-trigger.yml": BOAT_TRIGGER_WORKFLOW_SOURCE,
+        target_dir / "employee_workflow.py": EMPLOYEE_WORKFLOW_SOURCE,
+        target_dir / "employee_telegram_handlers.py": EMPLOYEE_TELEGRAM_HANDLERS_SOURCE,
+    }
+
+    for path, content in files_map.items():
+        if not content:
+            continue
+        write_file_if_missing(path, content, force=force)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Check each needed file and write missing ones (or overwrite with --force)."
+    )
+    parser.add_argument(
+        "--dir",
+        default=os.getenv("BETTER_ME_TARGET_DIR", "."),
+        help="Target directory for employee_workflow.py and employee_telegram_handlers.py",
+    )
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="Repository root directory for scaffold_better_me_employee.py and .github/workflows/boat-trigger.yml",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files instead of skipping them",
+    )
+    args = parser.parse_args()
+    create_all_missing_files(
+        target_dir=Path(args.dir).resolve(),
+        repo_root=Path(args.root).resolve(),
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()
